@@ -246,6 +246,7 @@ def main(argv=None) -> int:
     # ---- pygame ----
     if args.headless:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     import pygame
 
     pygame.init()
