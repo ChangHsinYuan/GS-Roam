@@ -12,6 +12,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 GSROOT = Path(__file__).resolve().parent.parent
 DATA = GSROOT / "data" / "kitti"
@@ -25,7 +26,7 @@ def unzip(src: Path, dst: Path):
     print(f"[OK] 解压 {src.name} -> {dst}")
 
 
-def find_metadata(meta_root: Path, seq: str) -> Path | None:
+def find_metadata(meta_root: Path, seq: str) -> Optional[Path]:
     """在解压出的元数据目录里找含 camstamp.txt 且属于目标序列的目录"""
     hits = [
         d for d in meta_root.rglob("camstamp.txt")
