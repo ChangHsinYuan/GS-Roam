@@ -4,7 +4,7 @@
 set -u
 URL="$1"; OUT="$2"; N="${3:-16}"
 
-LEN=$(curl -sI -m 30 "$URL" | grep -i content-length | tail -1 | tr -dc '0-9')
+LEN=$(curl -sIL -m 30 "$URL" | grep -i content-length | tail -1 | tr -dc '0-9')
 if [[ -z "$LEN" || "$LEN" -lt 1000 ]]; then echo "[E] 无法获取文件大小"; exit 1; fi
 echo "[i] 大小: $LEN bytes, 并行: $N"
 
@@ -21,7 +21,7 @@ fetch_part() {
         [[ "$SZ" -eq "$EXPECT" ]] && return 0
         # 从断点继续: 计算剩余Range
         local FROM=$((START + SZ))
-        curl -s -m 0 --connect-timeout 20 --speed-limit 10000 --speed-time 60 \
+        curl -sL -m 0 --connect-timeout 20 --speed-limit 10000 --speed-time 60 \
             -r "$FROM-$END" -o - "$URL" >> "$F" 2>/dev/null
         sleep 2
     done
