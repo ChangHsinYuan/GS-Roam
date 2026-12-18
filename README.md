@@ -14,14 +14,23 @@ KITTI 序列图像 + GPS/IMU 初始位姿
    WASD/鼠标 控制位姿 → gsplat 实时光栅化 → 开放世界漫游
 ```
 
+## 选型
+
+- **重建方法**：[VINGS-Mono](https://github.com/Fudan-MAGIC-Lab/VINGS-Mono)（TRO 2025, 复旦MAGIC Lab）
+  —— 视觉惯性 Gaussian Splatting SLAM：VIO前端估计位姿 ⊕ 增量2D高斯建图 ⊕ NVS回环 ⊕ 动态擦除，
+  官方支持 KITTI（含 `2011_10_03_drive_0042` 即 odometry 序列01 的现成配置）
+- **数据**：KITTI raw sync（10Hz IMU）序列 2011_10_03_drive_0042（= odometry seq 01, 2321帧）
+- **查看器**：形态待定，直接加载 VINGS-Mono 产出的 2D 高斯地图做 WASD 实时漫游
+
 ## 当前状态 / Roadmap
 
 - [x] 技术调研（见 [docs/survey.md](docs/survey.md)）
-- [x] 数据下载脚本
-- [ ] KITTI → 训练格式转换（`scripts/prepare_kitti.py`）
-- [ ] 3DGS trainer：gsplat + 位姿联合微调（`train/`）
+- [x] 数据下载脚本（并行分段下载器）
+- [x] VINGS-Mono 部署脚本（资源拉取 + 环境安装）
+- [ ] KITTI raw 解压 + 元数据放置（`scripts/prepare_kitti.py`）
+- [ ] 跑通 VINGS-Mono 训练，导出高斯地图（PLY）
 - [ ] WASD 实时漫游查看器（`viewer/`，形态待定）
-- [ ] 二期：动态物体处理（SAM2/YOLO mask）、超长序列分块训练
+- [ ] 二期：更多序列 / 更长轨迹、动态擦除调优
 
 ## 快速开始
 
