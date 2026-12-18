@@ -41,7 +41,10 @@ fail=0
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 [[ $fail -ne 0 ]] && { echo "[E] 部分段下载失败, 重跑本脚本可续传"; exit 1; }
 
-cat $(ls "$TMP"/part_* | sort -t_ -k2 -n) > "$OUT"
+: > "$OUT"
+for i in $(seq 0 $((N-1))); do
+    [[ -f "$TMP/part_$i" ]] && cat "$TMP/part_$i" >> "$OUT"
+done
 ACTUAL=$(stat -c%s "$OUT")
 if [[ "$ACTUAL" == "$LEN" ]]; then
     rm -rf "$TMP"; echo "[OK] $OUT ($ACTUAL bytes) 校验通过"
