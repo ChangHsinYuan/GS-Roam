@@ -222,7 +222,8 @@ class GaussianRenderer:
         args = [means3d, means2d, shs, colors, opacities, scales, rots]
         if self._has_scores:
             args.append(None)  # scores: unused by the C++ forward
-        args.append(None)      # cov3Ds_precomp
+        args.append(torch.empty(0, dtype=torch.float32,
+                                device=self.device))  # cov3Ds_precomp: 空张量=由scales现算
         args.append(settings)
         try:
             return self._rasterize(*args)

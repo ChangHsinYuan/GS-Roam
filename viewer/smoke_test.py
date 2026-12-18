@@ -311,7 +311,8 @@ def check_render_pipeline_mock(path: str, device: str) -> bool:
         assert seen["rotations"].shape == (scene.count, 4)
         assert seen["colors"].shape == (scene.count, 3)
         assert seen["means3D"].shape == (scene.count, 3)
-        assert seen["means2D"] is None and seen["scores"] is None and seen["cov"] is None
+        assert seen["means2D"] is None and seen["scores"] is None
+        assert isinstance(seen["cov"], torch.Tensor) and seen["cov"].numel() == 0
         assert seen["sh"].numel() == 0
         s = seen["settings"]
         assert s.sh_degree == 0 and s.scale_modifier == 1.0 and not s.prefiltered
