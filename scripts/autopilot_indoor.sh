@@ -27,7 +27,7 @@ EOF
 [ $? -ne 0 ] && { echo "[autopilot][E] 导入失败, 中止自动训练"; exit 1; }
 
 echo "[autopilot] 数据自检 bonn_crowd2..."
-python3 "$GSROOT/scripts/prepare_indoor.py" --seq bonn_crowd2 || { echo "[autopilot][E] 自检失败"; exit 1; }
+$PY "$GSROOT/scripts/prepare_indoor.py" --seq bonn_crowd2 || { echo "[autopilot][E] 自检失败"; exit 1; }
 
 echo "[autopilot] 启动 Bonn 训练 (GPU3)..."
 GPU_ID=3 bash "$GSROOT/scripts/run_indoor.sh" \

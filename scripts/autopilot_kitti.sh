@@ -18,7 +18,7 @@ done
 echo "[autopilot-kitti] 两项均就绪"
 
 echo "[autopilot-kitti] 解压+元数据+配置生成..."
-python3 "$GSROOT/scripts/prepare_kitti.py" --seq 2011_10_03_drive_0042 || exit 1
+$PY "$GSROOT/scripts/prepare_kitti.py" --seq 2011_10_03_drive_0042 || exit 1
 
 echo "[autopilot-kitti] 冒烟导入..."
 CUDA_VISIBLE_DEVICES=2 "$PY" -c "import torch, lietorch, diff_surfel_rasterization; print('imports ok')" || exit 1
