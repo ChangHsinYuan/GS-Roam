@@ -39,48 +39,68 @@ except ImportError:  # running as a plain script from viewer/
 # --------------------------------------------------------------------------- #
 
 class CameraState:
-    """Viewer convention: camera +Z forward, +X right, +Y down (OpenCV-like,
-    matching the SLAM c2w poses); world +Y is treated as 'up' (flip with
-    up_y=-1 for Y-down worlds)."""
+    """Viewer convention: camera +Z forward, +X right, +Y down (OpenCV-like).
+
+    内部持有正交旋转基 basis(列 = right, down, forward) + pos, 不用 yaw/pitch
+    参数化表达姿态 —— SLAM 轨迹的 R 常非正交(列间可达 6°), 参数化重建会引入
+    镜像/投影错位. 增量旋转直接作用于 basis: look 绕世界 up 与相机 right,
+    rotate_axis 绕任意世界轴(支持 roll). set_from_c2w 时 SVD 正交化.
+    """
 
     def __init__(self, pos=None, yaw=0.0, pitch=0.0):
         self.pos = np.zeros(3) if pos is None else \
             np.asarray(pos, dtype=np.float64).reshape(3).copy()
-        self.yaw = float(yaw)        # radians, around world Y
-        self.pitch = float(pitch)    # radians, clamped +/-89deg
+        self.basis = np.eye(3)  # 列: right(0), down(1), forward(2)
+        self.up_world = np.array([0.0, 1.0, 0.0])  # 默认 Y-up (旧行为)
+
+    def _rot(self, k: np.ndarray, a: float) -> np.ndarray:
+        """Rodrigues 轴角旋转矩阵."""
+        k = k / max(np.linalg.norm(k), 1e-12)
+        K = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+        return np.eye(3) + math.sin(a) * K + (1.0 - math.cos(a)) * (K @ K)
 
     # ---- basis vectors ----
     def forward(self) -> np.ndarray:
-        sy, cy = math.sin(self.yaw), math.cos(self.yaw)
-        sp, cp = math.sin(self.pitch), math.cos(self.pitch)
-        return np.array([sy * cp, sp, cy * cp])
+        return self.basis[:, 2].copy()
 
     def right(self) -> np.ndarray:
-        return np.array([math.cos(self.yaw), 0.0, -math.sin(self.yaw)])
+        return self.basis[:, 0].copy()
 
     # ---- pose ----
     def c2w(self) -> np.ndarray:
-        f = self.forward()
-        r = self.right()
-        down = np.cross(f, r)  # camera +Y (image-down), completes RH basis
         m = np.eye(4, dtype=np.float64)
-        m[:3, 0], m[:3, 1], m[:3, 2] = r, down, f
+        m[:3, :3] = self.basis
         m[:3, 3] = self.pos
         return m
 
+    def look(self, dyaw: float, dpitch: float) -> None:
+        """鼠标增量: dyaw 绕世界 up 水平转, dpitch 绕当前 right 俯仰."""
+        if dyaw:
+            self.basis = self._rot(self.up_world, dyaw) @ self.basis
+        if dpitch:
+            self.basis = self._rot(self.basis[:, 0], dpitch) @ self.basis
+
+    def rotate_axis(self, axis_idx: int, angle: float) -> None:
+        """绕世界坐标轴 axis_idx (0=x,1=y,2=z) 旋转整个相机姿态(保留 roll)."""
+        axis = np.zeros(3)
+        axis[axis_idx] = 1.0
+        self.basis = self._rot(axis, angle) @ self.basis
+
     def set_from_c2w(self, c2w: np.ndarray) -> None:
-        """Snap to a SLAM pose. Roll is dropped (yaw/pitch re-derived)."""
+        """Snap to a SLAM pose: SVD 正交化 R 后整基采用; 世界 up 从相机
+        up(=-col1, OpenCV) 的主导坐标轴推断 (TUM→±Y, KITTI droid→±X)."""
         c2w = np.asarray(c2w, dtype=np.float64)
         self.pos = c2w[:3, 3].astype(np.float64).copy()
-        f = c2w[:3, 2] / max(np.linalg.norm(c2w[:3, 2]), 1e-12)
-        if abs(f[1]) < 0.999:  # avoid gimbal lock when looking straight up
-            self.pitch = math.asin(max(-1.0, min(1.0, float(f[1]))))
-            self.yaw = math.atan2(float(f[0]), float(f[2]))
-        self.clamp_pitch()
-
-    def clamp_pitch(self) -> None:
-        lim = math.radians(89.0)
-        self.pitch = max(-lim, min(lim, self.pitch))
+        U, _, Vt = np.linalg.svd(c2w[:3, :3])
+        Ro = U @ Vt
+        if np.linalg.det(Ro) < 0:  # 反射阵纠正
+            U[:, -1] *= -1.0
+            Ro = U @ Vt
+        self.basis = Ro
+        up_cam = -Ro[:3, 1] / max(np.linalg.norm(Ro[:3, 1]), 1e-12)
+        axis = np.zeros(3)
+        axis[int(np.argmax(np.abs(up_cam)))] = 1.0
+        self.up_world = axis if axis @ up_cam > 0 else -axis
 
     def move(self, vec: np.ndarray, dist: float) -> None:
         n = float(np.linalg.norm(vec))
@@ -265,7 +285,7 @@ def main(argv=None) -> int:
         ext = max(st["extent"]) or 1.0
         cam.pos = c + np.array([0.0, 0.0, -2.5 * ext])
         cam.set_from_c2w(cam.c2w())  # yaw=0 -> looking +Z toward centroid
-    initial = CameraState(cam.pos, cam.yaw, cam.pitch)
+    initial_c2w = cam.c2w()
 
     speed = float(args.speed)
     sens = math.radians(args.mouse_sens)
@@ -285,7 +305,8 @@ def main(argv=None) -> int:
                 if ev.key == pygame.K_ESCAPE:
                     running = False
                 elif ev.key == pygame.K_r:
-                    cam = CameraState(initial.pos, initial.yaw, initial.pitch)
+                    cam = CameraState()
+                    cam.set_from_c2w(initial_c2w)
                     play_t0 = time.perf_counter()
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
                 dragging = True
@@ -316,9 +337,7 @@ def main(argv=None) -> int:
             cam.move(mv, speed * boost * dt)
             if dragging:
                 dx, dy = pygame.mouse.get_rel()
-                cam.yaw += dx * sens
-                cam.pitch += -dy * sens * up_y
-                cam.clamp_pitch()
+                cam.look(dx * sens, -dy * sens * up_y)
             c2w = cam.c2w()
             play_label = "spd %.1f m/s" % speed
 
@@ -330,10 +349,10 @@ def main(argv=None) -> int:
 
         fps_ema = 0.9 * fps_ema + 0.1 * (1.0 / dt)
         pos = c2w[:3, 3]
+        fwd = cam.forward()
         pygame.display.set_caption(
-            "GS-Roam | %4.1f FPS | %s | pos [%.2f %.2f %.2f] | yaw %+.1f pitch %+.1f"
-            % (fps_ema, play_label, pos[0], pos[1], pos[2],
-               math.degrees(cam.yaw), math.degrees(cam.pitch)))
+            "GS-Roam | %4.1f FPS | %s | pos [%.2f %.2f %.2f] | fwd [%.2f %.2f %.2f]"
+            % (fps_ema, play_label, pos[0], pos[1], pos[2], fwd[0], fwd[1], fwd[2]))
 
         frame_idx += 1
         if args.headless and frame_idx >= args.frames:

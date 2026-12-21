@@ -178,12 +178,11 @@ def build_arrays(props: Dict[str, np.ndarray], warnings: Optional[List[str]] = N
         opacity = np.ones(n)
         warnings.append("no opacity in PLY; using 1.0")
 
-    # ---- scaling: exp(raw), exactly TWO components (2DGS) ----
+    # ---- scaling: exp(raw), 2 (2DGS) or 3 (3DGS) components ----
     if "scale_0" in props and "scale_1" in props:
-        scaling = np.exp(np.stack([_col(props, "scale_0", n),
-                                   _col(props, "scale_1", n)], axis=1))
-        if "scale_2" in props:
-            warnings.append("PLY has scale_2 (3DGS-style); using only scale_0/scale_1")
+        sd = 3 if "scale_2" in props else 2
+        scaling = np.exp(np.stack([_col(props, "scale_%d" % i, n)
+                                   for i in range(sd)], axis=1))
     else:
         raise ValueError("PLY missing scale_0/scale_1 (not a 2DGS PLY?)")
     scaling = np.clip(np.nan_to_num(scaling, nan=1e-4, posinf=1e4), 1e-8, 1e4)
@@ -218,8 +217,9 @@ class GaussianScene:
         self.xyz = xyz            # (N,3) torch float32
         self.rgb = rgb            # (N,3) torch float32 in [0,1]
         self.opacity = opacity    # (N,1) torch float32 in [0,1]
-        self.scaling = scaling    # (N,2) torch float32, meters
+        self.scaling = scaling    # (N,2) 2DGS or (N,3) 3DGS, torch float32, meters
         self.rotation = rotation  # (N,4) torch float32 (w,x,y,z), unit
+        self.scale_dim = int(scaling.shape[1])
         self.meta = dict(meta or {})
 
     @property
@@ -259,13 +259,23 @@ class GaussianScene:
         return out
 
 
-def load_2dgs_ply(path, device="cuda:0", verbose=True) -> GaussianScene:
-    """Load a 2DGS PLY into GPU tensors ready for diff-surfel-rasterization."""
+def load_2dgs_ply(path, device="cuda:0", verbose=True, max_points=None) -> GaussianScene:
+    """Load a 2DGS PLY into GPU tensors ready for diff-surfel-rasterization.
+
+    max_points: 可选, 超过该值时随机下采样(大场景漫游用, 降光栅化负载).
+    """
     import torch
 
     props = read_ply_vertices(path)
     warnings: List[str] = []
     xyz, rgb, opacity, scaling, rot = build_arrays(props, warnings)
+
+    n = xyz.shape[0]
+    if max_points is not None and n > int(max_points):
+        sel = np.random.default_rng(0).choice(n, int(max_points), replace=False)
+        xyz, rgb, opacity = xyz[sel], rgb[sel], opacity[sel]
+        scaling, rot = scaling[sel], rot[sel]
+        warnings.append("downsampled %d -> %d gaussians (max_points)" % (n, len(sel)))
 
     dev = torch.device(device)
     if dev.type == "cuda" and not torch.cuda.is_available():

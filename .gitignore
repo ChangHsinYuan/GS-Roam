@@ -8,3 +8,8 @@ wandb/
 *.zip
 third_party/
 ckpts/
+*.ply
+results/
+models/
+data_stage/
+*.log

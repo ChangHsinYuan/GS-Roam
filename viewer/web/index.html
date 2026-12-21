@@ -12,15 +12,42 @@
        border-radius:4px;font-size:12px;white-space:pre;pointer-events:none}
   #tip{margin-top:10px;color:#999;font-size:12px;text-align:center}
   b{color:#ffd54a}
+  #pad{position:absolute;left:12px;bottom:12px;display:grid;gap:4px;
+       grid-template-areas:". w ." "a s d";pointer-events:auto;user-select:none}
+  #pad button,#rotbar button{width:46px;height:46px;border-radius:8px;border:1px solid #555;
+       background:rgba(0,0,0,.5);color:#ddd;font:bold 18px monospace;cursor:pointer;
+       touch-action:none}
+  #rotbar button{width:auto;padding:0 18px;height:40px;font-size:15px}
+  #pad button.on,#rotbar button.on{background:#ffd54a;color:#111;border-color:#ffd54a}
+  #pad [data-k=w]{grid-area:w}#pad [data-k=a]{grid-area:a}
+  #pad [data-k=s]{grid-area:s}#pad [data-k=d]{grid-area:d}
+  #rotbar{margin-top:8px;display:flex;gap:12px;justify-content:center}
+  #mapbar{margin-top:8px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  #mapbar button{width:auto;padding:0 16px;height:36px;font-size:14px;
+       border-radius:18px}
+  #mapbar button.on{background:#4ade80;color:#111;border-color:#4ade80}
 </style>
 </head>
 <body>
 <div id="wrap">
-  <canvas id="cv" width="960" height="540"></canvas>
+  <canvas id="cv" width="1241" height="376"></canvas>
   <div id="hud">点击画面锁定鼠标开始漫游</div>
+  <div id="pad">
+    <button data-k="w">W</button>
+    <button data-k="a">A</button><button data-k="s">S</button><button data-k="d">D</button>
+  </div>
+</div>
+<div id="mapbar"></div>
+<div id="rotbar">
+  <button data-k="j">↺ 左旋</button>
+  <button data-k="l">↻ 右旋</button>
 </div>
 <div id="tip">
-  <b>WASD</b> 移动 · <b>Q/E</b> 降/升 · <b>左键拖</b> 转视角 · <b>Shift</b> 加速 ·
+  <b>W/S</b> 沿轨迹进/退 · <b>A/D</b> 左/右转头(轨迹模式)或横移(自由模式) ·
+  <b>J/L</b> 左旋/右旋(两种模式) ·
+  <b>Q/E</b> 降/升 · <b>左键拖</b> 转视角 ·
+  <b>X/Y/Z+拖动</b> 绕世界X/Y/Z轴转 · <b>T</b> 轨迹/自由模式 ·
+  <b>C</b> 视线回正沿轨迹 · <b>Shift</b> 加速 ·
   <b>滚轮</b> 调速度 · <b>R</b> 复位 · <b>Esc</b> 释放鼠标
 </div>
 <script>
@@ -28,13 +55,17 @@ const cv = document.getElementById('cv');
 const hud = document.getElementById('hud');
 const ctx = cv.getContext('2d');
 let ws, keys = {}, speed = 1.5, fps = 0, lastT = 0, locked = false, n = 0;
+let trajMode = true;  // 服务端默认轨迹引导(有 --traj 时), 按 T 切换
 
 function connect() {
   ws = new WebSocket((location.protocol==='https:'?'wss://':'ws://') + location.host + '/ws');
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => hud.textContent = '已连接';
   ws.onmessage = (e) => {
-    if (typeof e.data === 'string') return;
+    if (typeof e.data === 'string') {
+      try { const m = JSON.parse(e.data); if (m.t==='maps') buildMaps(m); } catch(_){}
+      return;
+    }
     const blob = new Blob([e.data], {type:'image/jpeg'});
     const url = URL.createObjectURL(blob);
     const img = new Image();
@@ -43,7 +74,7 @@ function connect() {
     const now = performance.now();
     if (lastT) { const f = 1000/(now-lastT); fps = fps? fps*0.9+f*0.1 : f; }
     lastT = now;
-    if (++n % 6 === 0) hud.textContent = 'FPS ' + fps.toFixed(1) + ' | 速度 ' + speed.toFixed(1) + ' m/s'
+    if (++n % 6 === 0) hud.textContent = 'FPS ' + fps.toFixed(1) + ' | 速度 ' + speed.toFixed(1) + ' m/s | 模式: ' + (trajMode ? '轨迹引导(W沿切线)' : '自由飞行')
         + (locked ? '' : '\n点击画面锁定鼠标');
   };
   ws.onclose = () => { hud.textContent = '连接断开, 3s后重连'; setTimeout(connect, 3000); };
@@ -51,18 +82,46 @@ function connect() {
 connect();
 
 const send = (o) => ws && ws.readyState===1 && ws.send(JSON.stringify(o));
+const kbtn = {};
+document.querySelectorAll('[data-k]').forEach((b) => {
+  kbtn[b.dataset.k] = b;
+  const press = (on) => {
+    if (on && keys[b.dataset.k]) return;
+    if (on) { keys[b.dataset.k]=1; send({t:'kd', k:b.dataset.k}); }
+    else { delete keys[b.dataset.k]; send({t:'ku', k:b.dataset.k}); }
+    b.classList.toggle('on', !!on);
+  };
+  b.addEventListener('pointerdown', (e) => { e.preventDefault(); press(true); });
+  b.addEventListener('pointerup', () => press(false));
+  b.addEventListener('pointerleave', () => press(false));
+});
+const lightKey = (k) => { const b=kbtn[k]; if(b) b.classList.toggle('on', !!keys[k]); };
+function buildMaps(m) {
+  const bar = document.getElementById('mapbar');
+  bar.innerHTML = '';
+  m.names.forEach((nm, i) => {
+    const b = document.createElement('button');
+    b.textContent = '🗺 ' + nm;
+    if (i === m.active) b.classList.add('on');
+    b.addEventListener('click', () => send({t:'map', i}));
+    bar.appendChild(b);
+  });
+}
 addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (k==='shift') { send({t:'boost', v:5}); return; }
-  if ('wasdqe'.includes(k) && !keys[k]) { keys[k]=1; send({t:'kd', k}); }
+  if (k==='t' && !keys.t) { keys.t=1; trajMode=!trajMode; send({t:'mode'}); return; }
+  if ('wasdqexyzcjl'.includes(k) && !keys[k]) { keys[k]=1; send({t:'kd', k}); lightKey(k); }
   if (k==='r') send({t:'reset'});
 });
 addEventListener('keyup', (e) => {
   const k = e.key.toLowerCase();
   if (k==='shift') { send({t:'boost', v:1}); return; }
-  if (keys[k]) { delete keys[k]; send({t:'ku', k}); }
+  if (keys[k]) { delete keys[k]; send({t:'ku', k}); lightKey(k); }
 });
-addEventListener('blur', () => { keys={}; 'wasdqe'.split('').forEach(k=>send({t:'ku',k})); });
+addEventListener('blur', () => { keys={};
+  'wasdqexyzcjl'.split('').forEach(k=>send({t:'ku',k}));
+  Object.values(kbtn).forEach(b=>b.classList.remove('on')); });
 
 cv.addEventListener('click', () => cv.requestPointerLock());
 document.addEventListener('pointerlockchange', () => locked = document.pointerLockElement===cv);

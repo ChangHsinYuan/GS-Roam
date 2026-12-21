@@ -147,6 +147,12 @@ class GaussianRenderer:
         self.torch = torch
         self._rasterize = dsr.rasterize_gaussians
         self._settings_cls = dsr.GaussianRasterizationSettings
+        try:
+            import diff_gaussian_rasterization as dgr
+            self._gs3d_settings_cls = dgr.GaussianRasterizationSettings
+            self._gs3d_rasterize = dgr.GaussianRasterizer
+        except ImportError:
+            self._gs3d_settings_cls = None
         self.device = torch.device(device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA requested (%s) but unavailable" % device)
@@ -236,6 +242,38 @@ class GaussianRenderer:
 
     # ------------------------------ render ------------------------------- #
 
+    def _render_3dgs(self, scene, c2w, intr, H, W, view_t, proj_t, campos_t,
+                     bg_t, w2c):
+        """Standard 3DGS via patched 5-channel rasterizer (rgb+depth+alpha)."""
+        import numpy as _np
+        torch = self.torch
+        if self._gs3d_settings_cls is None:
+            raise RuntimeError("3DGS PLY needs diff_gaussian_rasterization")
+        xyz = scene.xyz
+        pc = xyz @ torch.as_tensor(w2c[:3, :3], dtype=torch.float32,
+                                   device=self.device).T \
+            + torch.as_tensor(_np.ascontiguousarray(w2c[:3, 3]), dtype=torch.float32,
+                              device=self.device)
+        z_s = pc[:, 2].contiguous()
+        colors5 = torch.cat([scene.rgb, z_s.unsqueeze(1),
+                             torch.ones_like(z_s).unsqueeze(1)], 1).contiguous()
+        bg5 = torch.cat([bg_t, torch.zeros(2, device=self.device)])
+        settings = self._gs3d_settings_cls(
+            image_height=int(H), image_width=int(W),
+            tanfovx=W / (2.0 * intr.fx), tanfovy=H / (2.0 * intr.fy),
+            bg=bg5, scale_modifier=1.0, viewmatrix=view_t, projmatrix=proj_t,
+            sh_degree=0, campos=campos_t, prefiltered=False, debug=False)
+        rasterizer = self._gs3d_rasterize(raster_settings=settings)
+        with torch.no_grad():
+            out, _radii = rasterizer(
+                means3D=xyz, means2D=torch.zeros_like(xyz), shs=None,
+                colors_precomp=colors5, opacities=scene.opacity,
+                scales=scene.scaling, rotations=scene.rotation,
+                cov3D_precomp=None)
+            img = out[:3].clamp(0.0, 1.0).mul_(255.0).round_()
+            img = img.to(torch.uint8).permute(1, 2, 0).contiguous()
+            return img.cpu().numpy()
+
     def render(self, scene, c2w, intr: Intrinsics,
                bg: Sequence[float] = (0.0, 0.0, 0.0)) -> np.ndarray:
         """Render one frame. Returns (H,W,3) uint8 RGB."""
@@ -260,6 +298,9 @@ class GaussianRenderer:
         campos_t = torch.from_numpy(campos_from_c2w(c2w)).float().to(self.device)
 
         bg_t = self._bg_tensor(bg)
+        if getattr(scene, "scale_dim", 2) == 3:
+            return self._render_3dgs(scene, c2w, intr, H, W, view_t, proj_t,
+                                     campos_t, bg_t, w2c)
         settings = self._raster_settings(
             H, W,
             tanfovx=W / (2.0 * intr.fx),   # consistent: focal_x=W/(2*tanfovx)=fx

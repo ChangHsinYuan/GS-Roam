@@ -1,64 +1,92 @@
 # GS-Roam
 
-> 3DGS 重建 KITTI 大场景 + WASD 实时漫游查看器 —— "开放世界"式自由探索重建的街景。
+> 有了高斯地图 `ply` 和相机轨迹，就能在浏览器里骑车逛 —— 插件式 3DGS 漫游查看器。
 
-## 项目目标
+GS-Roam **只做一件事**：把现成的高斯地图（Gaussian Splatting PLY）+ 相机轨迹导入网页，提供流畅的实时交互漫游。**不包含任何建图/训练过程**——地图怎么来的，请各显神通。
 
 ```
-KITTI 序列图像 + GPS/IMU 初始位姿
+任意方法产出的 3DGS/2DGS 地图  +  相机轨迹
+  (DiskChunGS / VINGS-Mono / Photo-SLAM / SplaTAM / MonoGS / ...)
         │
-        ▼   3DGS 训练（高斯优化 ⊕ 相机位姿联合微调）
-   scene.ply（高斯点云）
-        │
-        ▼   自研实时查看器
-   WASD/鼠标 控制位姿 → gsplat 实时光栅化 → 开放世界漫游
+        ▼  GS-Roam
+  浏览器串流漫游：轨迹骑行 / WASD 自由飞 / 多地图切换
 ```
 
-## 选型
+## 特性
 
-- **重建方法**：[VINGS-Mono](https://github.com/Fudan-MAGIC-Lab/VINGS-Mono)（TRO 2025, 复旦MAGIC Lab）
-  —— 视觉惯性 Gaussian Splatting SLAM：VIO前端估计位姿 ⊕ 增量2D高斯建图 ⊕ NVS回环 ⊕ 动态擦除，
-  官方支持 KITTI（含 `2011_10_03_drive_0042` 即 odometry 序列01 的现成配置）
-- **数据**：KITTI raw sync（10Hz IMU）序列 2011_10_03_drive_0042（= odometry seq 01, 2321帧）
-- **查看器**：形态待定，直接加载 VINGS-Mono 产出的 2D 高斯地图做 WASD 实时漫游
-
-## 当前状态 / Roadmap
-
-- [x] 技术调研（见 [docs/survey.md](docs/survey.md)）
-- [x] 数据下载脚本（并行分段下载器）
-- [x] VINGS-Mono 部署脚本（资源拉取 + 环境安装）
-- [ ] KITTI raw 解压 + 元数据放置（`scripts/prepare_kitti.py`）
-- [ ] 跑通 VINGS-Mono 训练，导出高斯地图（PLY）
-- [ ] WASD 实时漫游查看器（`viewer/`，形态待定）
-- [ ] 二期：更多序列 / 更长轨迹、动态擦除调优
+- **轨迹骑行模式**（默认）：沿给定相机轨迹前进，`W/S` 加减速、`A/D` 绕竖直轴转头（骑车转弯）、`Q/E` 平移、`Shift` 冲刺、`C` 回正、`R` 回起点
+- **自由漫游模式**：`T` 切换，鼠标指针锁定 + WASD 六自由度飞行
+- **多地图切换**：`--ply` 传多个地图，页面底部按钮热切换（懒加载 + 缓存）
+- **零客户端安装**：WebSocket 推 JPEG 串流，浏览器即开即用，支持触屏按钮盘
+- **大场景友好**：超高斯数自动下采样、逐帧限速背压丢帧
 
 ## 快速开始
 
 ```bash
-# 1. 下载数据（默认 seq01 raw，4.2GB，快速验证；--full 为 65GB 全量）
-bash scripts/download_kitti.sh --out data/kitti
+pip install torch numpy opencv-python-headless websockets plyfile
+# 3DGS 地图需 diff-gaussian-rasterization，2DGS 地图需 diff-surfel-rasterization
+# (各自从对应官方仓库安装 CUDA 扩展)
 
-# 2. 转换训练格式（TODO）
-# 3. 训练（TODO）
-# 4. 漫游（TODO）
+python viewer/web_roam.py \
+    --ply map.ply \
+    --traj traj_c2w \
+    --width 1226 --height 370 \
+    --fx 707.09 --fy 707.09 --cx 601.89 --cy 183.11 \
+    --port 8770
+# 浏览器打开 http://<host>:8770
 ```
+
+多地图切换（轨迹目录按约定放在 ply 旁）：
+
+```bash
+python viewer/web_roam.py --ply map04.ply map07.ply --width 1226 --height 370
+# 自动发现同目录 map04_traj_c2w/ map07_traj_c2w/
+```
+
+## 输入格式
+
+| 输入 | 格式 |
+|------|------|
+| 高斯地图 | 标准 3DGS PLY（`x y z f_dc f_rest_* opacity scale_* rot_*`）或 2DGS PLY（`scale_0 scale_1`），按属性名解析，顺序无关 |
+| 相机轨迹 | 目录内逐帧 4×4 c2w 矩阵 txt（`000000.txt` 起，`np.loadtxt` 可读）；或 TUM 格式 txt 用 `scripts/tum_to_c2w_dir.py` 一键转换 |
+
+## Demo：KITTI odometry
+
+用 [DiskChunGS](https://github.com/cmc-o612/DiskChunGS)（CVPR 2025）官方仓库对 KITTI odometry 序列建图，导出分块转 PLY 后直接漫游：
+
+| 序列 | 帧数 | 高斯数 | PSNR | 轨迹误差 |
+|------|------|--------|------|----------|
+| 04 | 271 | 44.9 万 | 21.69 | 0.17 m / 2.80° |
+| 07 | 1101 | 123.7 万 | 19.78 | 0.36 m / 2.83° |
+
+（得分为上游 DiskChunGS 方法本身的复现结果，与 GS-Roam 无关；GS-Roam 仅消费其输出。）
+
+## 硬件
+
+- NVIDIA GPU（官方方法产出地图的显存占用量级：45 万高斯 ≈ 5 GB，124 万高斯 ≈ 7 GB）
+- 渲染与串流同卡即可，无训练负载
 
 ## 目录结构
 
 ```
 GS-Roam/
-├── docs/survey.md          # 方法调研与选型报告
+├── viewer/
+│   ├── web_roam.py    # WebSocket 服务器 + 渲染循环 + 多地图
+│   ├── roam.py        # 相机状态机（骑行/自由漫游控制逻辑）
+│   ├── gs_scene.py    # 2DGS/3DGS PLY 解析 → 激活张量
+│   ├── renderer.py    # 离屏 CUDA 光栅化封装
+│   └── web/index.html # 前端（按钮盘/地图条/按键处理）
 ├── scripts/
-│   ├── download_kitti.sh   # KITTI 数据下载（S3 直链，断点续传）
-│   └── prepare_kitti.py    # KITTI → 训练格式转换（TODO）
-├── train/                  # 3DGS 训练（位姿联合优化）（TODO）
-├── viewer/                 # WASD 实时漫游查看器（TODO）
-├── data/                   # 数据（gitignore）
-└── outputs/                # 训练产物（gitignore）
+│   └── tum_to_c2w_dir.py  # TUM 轨迹 → 逐帧 c2w 目录
+└── docs/survey.md     # 调研笔记
 ```
 
-## 环境
+## 致谢
 
-- GPU：RTX 4090 ×4（任选空闲卡）
-- 依赖：PyTorch + gsplat（PyPI 安装，JIT 编译 CUDA）
-- 数据：KITTI odometry（官方 S3 直链可直连，无需代理）
+- [DiskChunGS](https://github.com/cmc-o612/DiskChunGS) / [VINGS-Mono](https://github.com/Fudan-MAGIC-Lab/VINGS-Mono) / [Photo-SLAM](https://github.com/hku-mars/Photo-SLAM) 等上游建图方法
+- [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) (Kerbl et al.) 与 [2D Gaussian Splatting](https://github.com/hbb1/2d-gaussian-splatting) (Huang et al.)
+- [ORB-SLAM3](https://github.com/UZ-SLAMLab/ORB_SLAM3)
+
+## License
+
+MIT
