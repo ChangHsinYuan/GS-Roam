@@ -8,18 +8,18 @@
   html,body{margin:0;height:100%;background:#0b0e14;color:#dfe6f3;font:14px/1.5 system-ui,sans-serif;overflow:hidden}
   canvas{display:block}
   #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:10px 14px;
-       background:rgba(10,14,22,.82);backdrop-filter:blur(6px);border-top:1px solid #26304a;flex-wrap:wrap}
+       background:rgba(10,14,22,.82);backdrop-filter:blur(6px);border-top:1px solid #26304a;flex-wrap:wrap;z-index:100}
   button,select,input[type=range]{accent-color:#4f8cff}
   button{background:#1c2740;color:#dfe6f3;border:1px solid #34406b;border-radius:8px;padding:6px 16px;cursor:pointer}
   button:hover{background:#27355c}
   button.on{background:#2f66d0;border-color:#4f8cff}
   #seek{flex:1;min-width:160px}
   #tag{position:fixed;top:10px;left:14px;background:rgba(10,14,22,.8);padding:6px 12px;border-radius:8px;
-       border:1px solid #26304a;font-size:12px;color:#9fb0d0;z-index:5}
+       border:1px solid #26304a;font-size:12px;color:#9fb0d0;z-index:100}
   #help{position:fixed;top:10px;right:14px;background:rgba(10,14,22,.8);padding:6px 12px;border-radius:8px;
-       border:1px solid #26304a;font-size:12px;color:#9fb0d0;z-index:5;text-align:right}
+       border:1px solid #26304a;font-size:12px;color:#9fb0d0;z-index:100;text-align:right}
   #msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;
-       background:#0b0e14;z-index:10;transition:opacity .4s}
+       background:#0b0e14;z-index:200;transition:opacity .4s}
   #pbar{width:min(420px,70vw);height:8px;border-radius:4px;background:#1c2740;overflow:hidden}
   #pfill{height:100%;width:0;background:#4f8cff;transition:width .2s}
 </style>
@@ -58,7 +58,7 @@ const $ = id => document.getElementById(id);
 
 let viewer;
 try {
-  viewer = new GaussianSplats3D.Viewer({ sharedMemoryForWorkers: false });
+  viewer = new GaussianSplats3D.Viewer({ sharedMemoryForWorkers: false, useBuiltInControls: false });
   await viewer.addSplatScene('../assets/demo/kitti04s_demo.ply', {
     streamView: true,
     onProgress: p => { $('pfill').style.width = p + '%'; $('mtext').textContent = '加载高斯地图 ' + p.toFixed(0) + '%'; }
@@ -90,11 +90,10 @@ const poses = data.poses.map(a => {
 });
 
 const cam = viewer.camera;
-if (viewer.controls) viewer.controls.enabled = false;
 cam.near = 0.1; cam.far = 2000; cam.updateProjectionMatrix();
 
 function applyPose(idx, frac) {
-  const i = Math.min(Math.floor(idx), N - 2);
+  const i = Math.min(Math.max(Math.floor(idx), 0), N - 2);
   const a = poses[i], b = poses[i + 1];
   cam.position.lerpVectors(a.p, b.p, frac);
   cam.quaternion.slerpQuaternions(a.q, b.q, frac);
@@ -185,7 +184,7 @@ $('speed').onchange = e => { speed = parseFloat(e.target.value); };
 applyPose(0, 0);
 let last = performance.now();
 function loop(now) {
-  const dt = Math.min((now - last) / 1000, 0.1);
+  const dt = Math.max(0, Math.min((now - last) / 1000, 0.1));
   last = now;
   if (mode === 'fly') flyStep(dt);
   else if (playing) {
