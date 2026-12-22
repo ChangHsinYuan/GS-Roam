@@ -22,6 +22,16 @@ GS-Roam **只做一件事**：把现成的高斯地图（Gaussian Splatting PLY�
 - **零客户端安装**：WebSocket 推 JPEG 串流，浏览器即开即用，支持触屏按钮盘
 - **大场景友好**：超高斯数自动下采样、逐帧限速背压丢帧
 
+## 30 秒跑通示例
+
+仓库自带一份抽稀示例：`assets/demo/kitti04_demo.ply`（KITTI odometry 04，上游 DiskChunGS 产出 44.9 万高斯中均匀抽取 10 万）+ 完整 271 帧轨迹（65KB）：
+
+```bash
+python viewer/web_roam.py --ply assets/demo/kitti04_demo.ply \
+    --width 1226 --height 370 --fx 707.09 --fy 707.09 --cx 601.89 --cy 183.11
+# 轨迹自动发现于同目录 kitti04_demo_traj_c2w/, 浏览器打开 http://localhost:8770
+```
+
 ## 快速开始
 
 ```bash
