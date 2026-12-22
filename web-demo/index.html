@@ -107,6 +107,9 @@ let playing = true, speed = 1, t = 0;
 const keys = {};
 let yaw = 0, pitch = 0;
 const eul = new THREE.Euler(0, 0, 0, 'YXZ');
+// 本世界 y 轴朝下(OpenCV), 相机姿态含 Rx(180°) 翻转; 飞行时先解除翻转再分解欧拉角
+const FLIP = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+const qTmp = new THREE.Quaternion();
 
 function enterFly() {
   if (mode === 'fly') return;
@@ -114,7 +117,7 @@ function enterFly() {
   $('fly').classList.add('on');
   $('play').textContent = '▶ 恢复骑行';
   $('play').classList.remove('on');
-  eul.setFromQuaternion(cam.quaternion, 'YXZ');
+  eul.setFromQuaternion(qTmp.copy(FLIP).multiply(cam.quaternion), 'YXZ');
   yaw = eul.y; pitch = eul.x;
   document.body.requestPointerLock?.();
   $('help').innerHTML = '自由飞行 · Esc 或 F 退出<br>W/A/S/D 平移 · Q/E 升降 · 鼠标视角 · Shift 加速';
@@ -151,7 +154,7 @@ const fwd = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vec
 function flyStep(dt) {
   const boost = keys['ShiftLeft'] || keys['ShiftRight'] ? 3 : 1;
   const v = 12 * boost * dt;
-  cam.quaternion.setFromEuler(eul.set(pitch, yaw, 0, 'YXZ'));
+  cam.quaternion.copy(FLIP).multiply(qTmp.setFromEuler(eul.set(pitch, yaw, 0, 'YXZ')));
   fwd.set(0, 0, -1).applyQuaternion(cam.quaternion);
   right.set(1, 0, 0).applyQuaternion(cam.quaternion);
   if (keys['KeyW']) cam.position.addScaledVector(fwd, v);
