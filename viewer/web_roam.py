@@ -432,7 +432,10 @@ async def main():
     dev = args.device if torch.cuda.is_available() else "cpu"
     # 多地图: 每个 ply 配同目录 <ply名>_traj_c2w/ 轨迹目录(若存在)
     maps = []
-    for p in args.ply:
+    import re
+    def _natkey(s):
+        return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", Path(s).stem)]
+    for p in sorted(args.ply, key=_natkey):
         pp = Path(p)
         tdir = pp.with_name(pp.stem + "_traj_c2w")
         poses = load_trajectory(str(tdir)) if tdir.is_dir() else None
