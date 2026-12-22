@@ -35,11 +35,12 @@
 </head>
 <body>
 <div id="tag">GS-Roam · KITTI odometry 04 前 120 帧重建 · DiskChunGS 产图</div>
-<div id="help">骑行中 · 点「自由飞行」或按 F 进入键鼠漫游<br>W/A/S/D 平移 · Q/E 升降 · 鼠标视角 · Shift 加速</div>
+<div id="help">骑行中 · F 自由飞行 · T 沿轨迹自由视角<br>沿轨迹模式拖拽鼠标环视</div>
 <div id="msg"><div id="mtext">加载高斯地图…</div><div id="pbar"><div id="pfill"></div></div></div>
 <div id="bar">
   <button id="play" class="on">⏸ 暂停骑行</button>
   <button id="fly">✈ 自由飞行 (F)</button>
+  <button id="follow">🛤 沿轨迹 (T)</button>
   <span>速度</span>
   <select id="speed">
     <option value="0.5">0.5×</option>
@@ -100,53 +101,77 @@ function applyPose(idx, frac) {
 }
 
 // ---------- 状态 ----------
-let mode = 'ride';          // ride | fly
+let mode = 'ride';          // ride | follow | fly
 let playing = true, speed = 1, t = 0;
 
-// ---------- 自由飞行 ----------
+// ---------- 模式切换 ----------
 const keys = {};
-let yaw = 0, pitch = 0;
+let yaw = 0, pitch = 0, lookDrag = false;
 const eul = new THREE.Euler(0, 0, 0, 'YXZ');
-// 本世界 y 轴朝下(OpenCV), 相机姿态含 Rx(180°) 翻转; 飞行时先解除翻转再分解欧拉角
+// 本世界 y 轴朝下(OpenCV), 相机姿态含 Rx(180°) 翻转; 自由视角先解除翻转再分解欧拉角
 const FLIP = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
 const qTmp = new THREE.Quaternion();
+let blend = null;           // follow 进入时的位置过渡 {from, t0}
 
-function enterFly() {
-  if (mode === 'fly') return;
-  mode = 'fly'; playing = false;
-  $('fly').classList.add('on');
-  $('play').textContent = '▶ 恢复骑行';
-  $('play').classList.remove('on');
+const HELP = {
+  ride: '骑行中 · F 自由飞行 · T 沿轨迹自由视角',
+  follow: '沿轨迹 · 拖拽鼠标环视 · Space 暂停/继续<br>F 全自由飞行 · T 回到骑行',
+  fly: '自由飞行 · W/A/S/D 平移 · Q/E 升降 · 鼠标视角<br>Shift 加速 · F 回骑行 · T 回轨迹'
+};
+function setButtons() {
+  $('fly').classList.toggle('on', mode === 'fly');
+  $('follow').classList.toggle('on', mode === 'follow');
+  playBtn.textContent = playing ? '⏸ 暂停骑行' : '▶ 恢复骑行';
+  playBtn.classList.toggle('on', playing);
+  $('help').innerHTML = HELP[mode];
+}
+function captureLook() {
   eul.setFromQuaternion(qTmp.copy(FLIP).multiply(cam.quaternion), 'YXZ');
   yaw = eul.y; pitch = eul.x;
-  document.body.requestPointerLock?.();
-  $('help').innerHTML = '自由飞行 · Esc 或 F 退出<br>W/A/S/D 平移 · Q/E 升降 · 鼠标视角 · Shift 加速';
 }
-function exitFly(resume) {
-  if (mode !== 'fly') return;
-  mode = 'ride';
-  $('fly').classList.remove('on');
-  document.exitPointerLock?.();
-  if (resume) {
-    playing = true;
-    $('play').textContent = '⏸ 暂停骑行';
-    $('play').classList.add('on');
-    $('help').innerHTML = '骑行中 · 点「自由飞行」或按 F 进入键鼠漫游<br>W/A/S/D 平移 · Q/E 升降 · 鼠标视角 · Shift 加速';
+function setMode(m, opts = {}) {
+  if (mode === m) return;
+  mode = m;
+  if (m === 'fly') {
+    playing = false;
+    captureLook();
+    document.body.requestPointerLock?.();
+  } else if (m === 'follow') {
+    captureLook();
+    blend = opts.blend ? { from: cam.position.clone(), t0: performance.now() } : null;
+    if (opts.resume) playing = true;
+  } else { // ride
+    blend = null;
+    if (opts.resume) playing = true;
+    document.exitPointerLock?.();
   }
+  setButtons();
 }
-$('fly').onclick = () => mode === 'fly' ? exitFly(false) : enterFly();
-
-document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && mode === 'fly') exitFly(false); });
+function enterFollow(fromFly) {
+  setMode('follow', fromFly ? { blend: true, resume: true } : {});
+}
+document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && mode === 'fly') setMode('ride'); });
 document.addEventListener('mousemove', e => {
-  if (mode !== 'fly' || !document.pointerLockElement) return;
-  yaw -= e.movementX * 0.0022;
-  pitch -= e.movementY * 0.0022;
-  pitch = Math.max(-1.45, Math.min(1.45, pitch));
+  if (mode === 'fly') {
+    if (!document.pointerLockElement) return;
+    yaw -= e.movementX * 0.0022;
+  } else if (mode === 'follow' && lookDrag) {
+    yaw -= e.movementX * 0.0022;
+  } else return;
+  pitch = Math.max(-1.45, Math.min(1.45, pitch - e.movementY * 0.0022));
 });
+document.addEventListener('mousedown', e => { if (mode === 'follow' && e.target.tagName === 'CANVAS') lookDrag = true; });
+document.addEventListener('mouseup', () => { lookDrag = false; });
 document.addEventListener('keydown', e => {
   keys[e.code] = true;
-  if (e.code === 'KeyF') mode === 'fly' ? exitFly(true) : enterFly();
+  if (e.code === 'KeyF') mode === 'fly' ? setMode('ride', { resume: true }) : setMode('fly');
+  if (e.code === 'KeyT') {
+    if (mode === 'follow') setMode('ride');
+    else if (mode === 'ride') setMode('follow');
+    else enterFollow(true);
+  }
   if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+  if (e.code === 'Escape' && mode === 'follow') setMode('ride');
 });
 document.addEventListener('keyup', e => { keys[e.code] = false; });
 
@@ -165,19 +190,45 @@ function flyStep(dt) {
   if (keys['KeyQ']) cam.position.addScaledVector(up, -v);
 }
 
+// ---------- 沿轨迹 ----------
+const trajPos = new THREE.Vector3();
+function trajPoint(tt) {
+  const f = tt * FPS;
+  const i = Math.min(Math.max(Math.floor(f), 0), N - 2);
+  return trajPos.lerpVectors(poses[i].p, poses[i + 1].p, f % 1);
+}
+function followStep(dt) {
+  if (playing) {
+    t = (t + dt * speed) % DUR;
+    seek.value = Math.floor(t * FPS);
+    tlabel.textContent = t.toFixed(1) + 's';
+  }
+  const target = trajPoint(t);
+  if (blend) {
+    const k = Math.min(1, (performance.now() - blend.t0) / 1200);
+    const ease = k * k * (3 - 2 * k);
+    cam.position.lerpVectors(blend.from, target, ease);
+    if (k >= 1) blend = null;
+  } else {
+    cam.position.copy(target);
+  }
+  cam.quaternion.copy(FLIP).multiply(qTmp.setFromEuler(eul.set(pitch, yaw, 0, 'YXZ')));
+}
+
 // ---------- 骑行播放 ----------
 const seek = $('seek'), tlabel = $('tlabel'), playBtn = $('play');
 seek.max = N - 1;
 
 function togglePlay() {
-  if (mode === 'fly') { exitFly(true); return; }
+  if (mode === 'fly') { enterFollow(true); return; }
   playing = !playing;
-  playBtn.textContent = playing ? '⏸ 暂停骑行' : '▶ 恢复骑行';
-  playBtn.classList.toggle('on', playing);
+  setButtons();
 }
 playBtn.onclick = togglePlay;
+$('fly').onclick = () => mode === 'fly' ? setMode('ride') : setMode('fly');
+$('follow').onclick = () => mode === 'follow' ? setMode('ride') : enterFollow(mode === 'fly');
 seek.oninput = () => {
-  if (mode === 'fly') exitFly(false);
+  if (mode === 'fly') enterFollow(true);
   t = seek.value / FPS;
   applyPose(seek.value, 0);
   tlabel.textContent = t.toFixed(1) + 's';
@@ -185,11 +236,13 @@ seek.oninput = () => {
 $('speed').onchange = e => { speed = parseFloat(e.target.value); };
 
 applyPose(0, 0);
+setButtons();
 let last = performance.now();
 function loop(now) {
   const dt = Math.max(0, Math.min((now - last) / 1000, 0.1));
   last = now;
   if (mode === 'fly') flyStep(dt);
+  else if (mode === 'follow') followStep(dt);
   else if (playing) {
     t = (t + dt * speed) % DUR;
     applyPose(t * FPS, (t * FPS) % 1);
