@@ -28,12 +28,12 @@ GS-Roam **只做一件事**：把现成的高斯地图（Gaussian Splatting PLY�
 
 ## 30 秒跑通示例
 
-仓库自带一份抽稀示例：`assets/demo/kitti04_demo.ply`（KITTI odometry 04，上游 DiskChunGS 产出 44.9 万高斯中均匀抽取 10 万）+ 完整 271 帧轨迹（65KB）：
+仓库自带一份全质量示例：`assets/demo/kitti04s_demo.ply`（KITTI odometry 04 前 120 帧截断序列，上游 DiskChunGS 完整重建约 24.9 万高斯，PSNR 20.47）+ 对应 120 帧轨迹（网页版 [在线 Demo](https://changhsinyuan.github.io/GS-Roam/web-demo/) 即用它）：
 
 ```bash
-python viewer/web_roam.py --ply assets/demo/kitti04_demo.ply \
+python viewer/web_roam.py --ply assets/demo/kitti04s_demo.ply \
     --width 1226 --height 370 --fx 707.09 --fy 707.09 --cx 601.89 --cy 183.11
-# 轨迹自动发现于同目录 kitti04_demo_traj_c2w/, 浏览器打开 http://localhost:8770
+# 轨迹经 scripts/tum_to_c2w_dir.py 转换后以 --traj 传入, 浏览器打开 http://localhost:8770
 ```
 
 ## 快速开始
@@ -73,6 +73,7 @@ python viewer/web_roam.py --ply map04.ply map07.ply --width 1226 --height 370
 | 序列 | 帧数 | 高斯数 | PSNR | 轨迹误差 |
 |------|------|--------|------|----------|
 | 04 | 271 | 44.9 万 | 21.69 | 0.17 m / 2.80° |
+| 04s（前 120 帧截断，网页示例） | 120 | 23.7 万 | 20.47 | — |
 | 07 | 1101 | 123.7 万 | 19.78 | 0.36 m / 2.83° |
 
 （得分为上游 DiskChunGS 方法本身的复现结果，与 GS-Roam 无关；GS-Roam 仅消费其输出。）
