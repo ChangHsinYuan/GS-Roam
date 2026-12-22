@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GS-Roam · KITTI 04 在线骑行 Demo</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0e14;color:#dfe6f3;font:14px/1.5 system-ui,sans-serif;overflow:hidden}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:10px 14px;
+       background:rgba(10,14,22,.82);backdrop-filter:blur(6px);border-top:1px solid #26304a}
+  button,select,input[type=range]{accent-color:#4f8cff}
+  button{background:#1c2740;color:#dfe6f3;border:1px solid #34406b;border-radius:8px;padding:6px 16px;cursor:pointer}
+  button:hover{background:#27355c}
+  #seek{flex:1}
+  #tag{position:fixed;top:10px;left:14px;background:rgba(10,14,22,.8);padding:6px 12px;border-radius:8px;
+       border:1px solid #26304a;font-size:12px;color:#9fb0d0}
+  #tip{position:fixed;top:10px;right:14px;background:rgba(10,14,22,.8);padding:6px 12px;border-radius:8px;
+       border:1px solid #26304a;font-size:12px;color:#9fb0d0}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.1/examples/jsm/",
+    "@mkkellogg/gaussian-splats-3d": "https://cdn.jsdelivr.net/npm/@mkkellogg/gaussian-splats-3d@0.4.5/build/gaussian-splats-3d.module.min.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="tag">GS-Roam · KITTI odometry 04 · 10 万高斯（DiskChunGS 产图）</div>
+<div id="tip">▶ 沿 SLAM 轨迹骑行 · ⏸ 后可鼠标拖拽环视</div>
+<div id="bar">
+  <button id="play">⏸ 暂停</button>
+  <span>速度</span>
+  <select id="speed">
+    <option value="0.5">0.5×</option>
+    <option value="1" selected>1×</option>
+    <option value="2">2×</option>
+    <option value="4">4×</option>
+  </select>
+  <input id="seek" type="range" min="0" max="270" value="0" step="1">
+  <span id="tlabel">0.0s</span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import * as GaussianSplats3D from '@mkkellogg/gaussian-splats-3d';
+
+const viewer = new GaussianSplats3D.Viewer({ sharedMemoryForWorkers: false });
+await viewer.addSplatScene('../assets/demo/kitti04_demo.ply', { streamView: true });
+viewer.start();
+
+const data = await fetch('./kitti04_traj.json').then(r => r.json());
+const N = data.n, FPS = data.fps;
+
+// OpenCV c2w (z前/y下) -> three.js c2w (z后/y上): 右乘 Rx(180°)
+const RX = new THREE.Matrix4().makeRotationX(Math.PI);
+const poses = data.poses.map(a => {
+  const m = new THREE.Matrix4().set(
+    a[0], a[1], a[2], a[3],
+    a[4], a[5], a[6], a[7],
+    a[8], a[9], a[10], a[11],
+    0, 0, 0, 1);
+  m.multiply(RX);
+  const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+  m.decompose(p, q, s);
+  return { p, q };
+});
+
+const cam = viewer.camera;
+let playing = true, speed = 1, t = 0;
+const DUR = (N - 1) / FPS;
+
+function applyPose(idx, frac) {
+  const i = Math.min(Math.floor(idx), N - 2);
+  const a = poses[i], b = poses[i + 1];
+  cam.position.lerpVectors(a.p, b.p, frac);
+  cam.quaternion.slerpQuaternions(a.q, b.q, frac);
+}
+
+const seek = document.getElementById('seek');
+const tlabel = document.getElementById('tlabel');
+const playBtn = document.getElementById('play');
+
+applyPose(0, 0);
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  if (playing) {
+    t = (t + dt * speed) % DUR;
+    applyPose(t * FPS, (t * FPS) % 1);
+    seek.value = Math.floor(t * FPS);
+    tlabel.textContent = t.toFixed(1) + 's';
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+playBtn.onclick = () => {
+  playing = !playing;
+  playBtn.textContent = playing ? '⏸ 暂停' : '▶ 播放';
+  viewer.controls.enabled = !playing;
+};
+seek.oninput = () => {
+  t = seek.value / FPS;
+  applyPose(seek.value, 0);
+  tlabel.textContent = t.toFixed(1) + 's';
+};
+document.getElementById('speed').onchange = e => { speed = parseFloat(e.target.value); };
+</script>
+</body>
+</html>

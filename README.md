@@ -6,6 +6,8 @@
 
 ![GS-Roam 漫游演示](assets/demo/demo.gif)
 
+🌐 **在线交互 Demo**（浏览器直接骑行，无需装任何东西）：[web-demo](https://changhsinyuan.github.io/GS-Roam/web-demo/) —— GitHub Pages 静态托管，由 GaussianSplats3D 在访客浏览器本地渲染同一份 10 万高斯示例地图。
+
 GS-Roam **只做一件事**：把现成的高斯地图（Gaussian Splatting PLY）+ 相机轨迹导入网页，提供流畅的实时交互漫游。**不包含任何建图/训练过程**——地图怎么来的，请各显神通。
 
 ```
