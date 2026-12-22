@@ -6,16 +6,22 @@
 <title>GS-Roam · KITTI 04 在线骑行 Demo</title>
 <style>
   html,body{margin:0;height:100%;background:#0b0e14;color:#dfe6f3;font:14px/1.5 system-ui,sans-serif;overflow:hidden}
+  canvas{display:block}
   #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:10px 14px;
-       background:rgba(10,14,22,.82);backdrop-filter:blur(6px);border-top:1px solid #26304a}
+       background:rgba(10,14,22,.82);backdrop-filter:blur(6px);border-top:1px solid #26304a;flex-wrap:wrap}
   button,select,input[type=range]{accent-color:#4f8cff}
   button{background:#1c2740;color:#dfe6f3;border:1px solid #34406b;border-radius:8px;padding:6px 16px;cursor:pointer}
   button:hover{background:#27355c}
-  #seek{flex:1}
+  button.on{background:#2f66d0;border-color:#4f8cff}
+  #seek{flex:1;min-width:160px}
   #tag{position:fixed;top:10px;left:14px;background:rgba(10,14,22,.8);padding:6px 12px;border-radius:8px;
-       border:1px solid #26304a;font-size:12px;color:#9fb0d0}
-  #tip{position:fixed;top:10px;right:14px;background:rgba(10,14,22,.8);padding:6px 12px;border-radius:8px;
-       border:1px solid #26304a;font-size:12px;color:#9fb0d0}
+       border:1px solid #26304a;font-size:12px;color:#9fb0d0;z-index:5}
+  #help{position:fixed;top:10px;right:14px;background:rgba(10,14,22,.8);padding:6px 12px;border-radius:8px;
+       border:1px solid #26304a;font-size:12px;color:#9fb0d0;z-index:5;text-align:right}
+  #msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;
+       background:#0b0e14;z-index:10;transition:opacity .4s}
+  #pbar{width:min(420px,70vw);height:8px;border-radius:4px;background:#1c2740;overflow:hidden}
+  #pfill{height:100%;width:0;background:#4f8cff;transition:width .2s}
 </style>
 <script type="importmap">
 {
@@ -28,10 +34,12 @@
 </script>
 </head>
 <body>
-<div id="tag">GS-Roam · KITTI odometry 04 · 10 万高斯（DiskChunGS 产图）</div>
-<div id="tip">▶ 沿 SLAM 轨迹骑行 · ⏸ 后可鼠标拖拽环视</div>
+<div id="tag">GS-Roam · KITTI odometry 04 前 120 帧重建 · DiskChunGS 产图</div>
+<div id="help">骑行中 · 点「自由飞行」或按 F 进入键鼠漫游<br>W/A/S/D 平移 · Q/E 升降 · 鼠标视角 · Shift 加速</div>
+<div id="msg"><div id="mtext">加载高斯地图…</div><div id="pbar"><div id="pfill"></div></div></div>
 <div id="bar">
-  <button id="play">⏸ 暂停</button>
+  <button id="play" class="on">⏸ 暂停骑行</button>
+  <button id="fly">✈ 自由飞行 (F)</button>
   <span>速度</span>
   <select id="speed">
     <option value="0.5">0.5×</option>
@@ -39,19 +47,33 @@
     <option value="2">2×</option>
     <option value="4">4×</option>
   </select>
-  <input id="seek" type="range" min="0" max="270" value="0" step="1">
+  <input id="seek" type="range" min="0" max="119" value="0" step="1">
   <span id="tlabel">0.0s</span>
 </div>
 <script type="module">
 import * as THREE from 'three';
 import * as GaussianSplats3D from '@mkkellogg/gaussian-splats-3d';
 
-const viewer = new GaussianSplats3D.Viewer({ sharedMemoryForWorkers: false });
-await viewer.addSplatScene('../assets/demo/kitti04_demo.ply', { streamView: true });
-viewer.start();
+const $ = id => document.getElementById(id);
+
+let viewer;
+try {
+  viewer = new GaussianSplats3D.Viewer({ sharedMemoryForWorkers: false });
+  await viewer.addSplatScene('../assets/demo/kitti04s_demo.ply', {
+    streamView: true,
+    onProgress: p => { $('pfill').style.width = p + '%'; $('mtext').textContent = '加载高斯地图 ' + p.toFixed(0) + '%'; }
+  });
+  viewer.start();
+  $('msg').style.opacity = 0;
+  setTimeout(() => $('msg').remove(), 500);
+} catch (e) {
+  $('mtext').textContent = '加载失败: ' + e.message;
+  $('pbar').remove();
+  throw e;
+}
 
 const data = await fetch('./kitti04_traj.json').then(r => r.json());
-const N = data.n, FPS = data.fps;
+const N = data.n, FPS = data.fps, DUR = (N - 1) / FPS;
 
 // OpenCV c2w (z前/y下) -> three.js c2w (z后/y上): 右乘 Rx(180°)
 const RX = new THREE.Matrix4().makeRotationX(Math.PI);
@@ -68,8 +90,8 @@ const poses = data.poses.map(a => {
 });
 
 const cam = viewer.camera;
-let playing = true, speed = 1, t = 0;
-const DUR = (N - 1) / FPS;
+if (viewer.controls) viewer.controls.enabled = false;
+cam.near = 0.1; cam.far = 2000; cam.updateProjectionMatrix();
 
 function applyPose(idx, frac) {
   const i = Math.min(Math.floor(idx), N - 2);
@@ -78,16 +100,95 @@ function applyPose(idx, frac) {
   cam.quaternion.slerpQuaternions(a.q, b.q, frac);
 }
 
-const seek = document.getElementById('seek');
-const tlabel = document.getElementById('tlabel');
-const playBtn = document.getElementById('play');
+// ---------- 状态 ----------
+let mode = 'ride';          // ride | fly
+let playing = true, speed = 1, t = 0;
+
+// ---------- 自由飞行 ----------
+const keys = {};
+let yaw = 0, pitch = 0;
+const eul = new THREE.Euler(0, 0, 0, 'YXZ');
+
+function enterFly() {
+  if (mode === 'fly') return;
+  mode = 'fly'; playing = false;
+  $('fly').classList.add('on');
+  $('play').textContent = '▶ 恢复骑行';
+  $('play').classList.remove('on');
+  eul.setFromQuaternion(cam.quaternion, 'YXZ');
+  yaw = eul.y; pitch = eul.x;
+  document.body.requestPointerLock?.();
+  $('help').innerHTML = '自由飞行 · Esc 或 F 退出<br>W/A/S/D 平移 · Q/E 升降 · 鼠标视角 · Shift 加速';
+}
+function exitFly(resume) {
+  if (mode !== 'fly') return;
+  mode = 'ride';
+  $('fly').classList.remove('on');
+  document.exitPointerLock?.();
+  if (resume) {
+    playing = true;
+    $('play').textContent = '⏸ 暂停骑行';
+    $('play').classList.add('on');
+    $('help').innerHTML = '骑行中 · 点「自由飞行」或按 F 进入键鼠漫游<br>W/A/S/D 平移 · Q/E 升降 · 鼠标视角 · Shift 加速';
+  }
+}
+$('fly').onclick = () => mode === 'fly' ? exitFly(false) : enterFly();
+
+document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && mode === 'fly') exitFly(false); });
+document.addEventListener('mousemove', e => {
+  if (mode !== 'fly' || !document.pointerLockElement) return;
+  yaw -= e.movementX * 0.0022;
+  pitch -= e.movementY * 0.0022;
+  pitch = Math.max(-1.45, Math.min(1.45, pitch));
+});
+document.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyF') mode === 'fly' ? exitFly(true) : enterFly();
+  if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+const fwd = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+function flyStep(dt) {
+  const boost = keys['ShiftLeft'] || keys['ShiftRight'] ? 3 : 1;
+  const v = 12 * boost * dt;
+  cam.quaternion.setFromEuler(eul.set(pitch, yaw, 0, 'YXZ'));
+  fwd.set(0, 0, -1).applyQuaternion(cam.quaternion);
+  right.set(1, 0, 0).applyQuaternion(cam.quaternion);
+  if (keys['KeyW']) cam.position.addScaledVector(fwd, v);
+  if (keys['KeyS']) cam.position.addScaledVector(fwd, -v);
+  if (keys['KeyD']) cam.position.addScaledVector(right, v);
+  if (keys['KeyA']) cam.position.addScaledVector(right, -v);
+  if (keys['KeyE']) cam.position.addScaledVector(up, v);
+  if (keys['KeyQ']) cam.position.addScaledVector(up, -v);
+}
+
+// ---------- 骑行播放 ----------
+const seek = $('seek'), tlabel = $('tlabel'), playBtn = $('play');
+seek.max = N - 1;
+
+function togglePlay() {
+  if (mode === 'fly') { exitFly(true); return; }
+  playing = !playing;
+  playBtn.textContent = playing ? '⏸ 暂停骑行' : '▶ 恢复骑行';
+  playBtn.classList.toggle('on', playing);
+}
+playBtn.onclick = togglePlay;
+seek.oninput = () => {
+  if (mode === 'fly') exitFly(false);
+  t = seek.value / FPS;
+  applyPose(seek.value, 0);
+  tlabel.textContent = t.toFixed(1) + 's';
+};
+$('speed').onchange = e => { speed = parseFloat(e.target.value); };
 
 applyPose(0, 0);
 let last = performance.now();
 function loop(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
-  if (playing) {
+  if (mode === 'fly') flyStep(dt);
+  else if (playing) {
     t = (t + dt * speed) % DUR;
     applyPose(t * FPS, (t * FPS) % 1);
     seek.value = Math.floor(t * FPS);
@@ -96,18 +197,6 @@ function loop(now) {
   requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
-
-playBtn.onclick = () => {
-  playing = !playing;
-  playBtn.textContent = playing ? '⏸ 暂停' : '▶ 播放';
-  viewer.controls.enabled = !playing;
-};
-seek.oninput = () => {
-  t = seek.value / FPS;
-  applyPose(seek.value, 0);
-  tlabel.textContent = t.toFixed(1) + 's';
-};
-document.getElementById('speed').onchange = e => { speed = parseFloat(e.target.value); };
 </script>
 </body>
 </html>
