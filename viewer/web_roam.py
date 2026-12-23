@@ -359,6 +359,7 @@ async def render_loop(sess: RoamSession):
 def maps_state() -> dict:
     return {"t": "maps",
             "names": [m["name"] for m in SESS.maps] if SESS.maps else [],
+            "labels": [m.get("label") for m in SESS.maps] if SESS.maps else [],
             "active": SESS.active}
 
 
@@ -406,6 +407,9 @@ async def main():
     ap.add_argument("--ply", required=True, nargs="+",
                     help="2DGS ply 列表(多地图可切换); 轨迹约定为同目录 "
                          "<ply名>_traj_c2w/ 目录")
+    ap.add_argument("--label", nargs="+", default=None,
+                    help="地图方法标注(显示在序号左侧): 给 1 个则应用到全部, "
+                         "给多个则与 --ply 一一对应(按 ply 原始顺序)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8770)
@@ -433,13 +437,21 @@ async def main():
     # 多地图: 每个 ply 配同目录 <ply名>_traj_c2w/ 轨迹目录(若存在)
     maps = []
     import re
+    labels = args.label
+    if labels and len(labels) == 1 and len(args.ply) > 1:
+        labels = labels * len(args.ply)
+    if labels and len(labels) != len(args.ply):
+        print("[w] --label 数量与 --ply 不一致, 忽略标签", flush=True)
+        labels = None
     def _natkey(s):
         return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", Path(s).stem)]
-    for p in sorted(args.ply, key=_natkey):
+    for p, lb in sorted(zip(args.ply, labels or [None]*len(args.ply)),
+                        key=lambda x: _natkey(x[0])):
         pp = Path(p)
         tdir = pp.with_name(pp.stem + "_traj_c2w")
         poses = load_trajectory(str(tdir)) if tdir.is_dir() else None
         m = {"name": pp.stem.replace("official", "") or pp.stem,
+             "label": lb,
              "ply": str(pp), "scene": None, "poses": poses}
         if poses:
             up_cam = -poses[0][:3, 1]

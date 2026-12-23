@@ -101,7 +101,7 @@ function buildMaps(m) {
   bar.innerHTML = '';
   m.names.forEach((nm, i) => {
     const b = document.createElement('button');
-    b.textContent = '🗺 ' + nm;
+    b.textContent = '🗺 ' + (m.labels && m.labels[i] ? m.labels[i] + ' · ' : '') + nm;
     if (i === m.active) b.classList.add('on');
     b.addEventListener('click', () => send({t:'map', i}));
     bar.appendChild(b);
