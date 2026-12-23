@@ -9,7 +9,7 @@ while true; do
       PYTHONPATH=/mnt/disk_sdb/zxy/GS-Roam/third_party/VINGS-Mono/submodules:/mnt/disk_sdb/zxy/GS-Roam/third_party/VINGS-Mono/scripts \
       /mnt/disk_sdb/zxy/envs/vings_vio/bin/python viewer/web_roam.py \
       --ply $MAPS \
-      --label 'DiskChunGS on KITTI' \
+      --label 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'DiskChunGS on KITTI' 'Street Gaussians on Waymo' \
       --width 1226 --height 370 \
       --fx 707.0913 --fy 707.0913 --cx 601.8877 --cy 183.1104 \
       --device cuda:0 --port 8770 >> outputs/gtmap/webroam.log 2>&1
