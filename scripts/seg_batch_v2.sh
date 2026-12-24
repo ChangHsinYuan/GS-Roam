@@ -5,6 +5,8 @@ set -e
 cd /mnt/disk_sdb/zxy/GS-Roam
 PY=/mnt/disk_sdb/zxy/envs/street-gaussian/bin/python
 export CUDA_VISIBLE_DEVICES=2
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
 
 MAPS="official00 official01 official02 official03 official04 official05 \
 official06 official07 official08 official09 official10 waymo031"
