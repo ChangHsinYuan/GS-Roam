@@ -26,6 +26,13 @@
   #mapbar button{width:auto;padding:0 16px;height:36px;font-size:14px;
        border-radius:18px}
   #mapbar button.on{background:#4ade80;color:#111;border-color:#4ade80}
+  #loading{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;
+       flex-direction:column;align-items:center;justify-content:center;z-index:99;
+       gap:14px;cursor:wait}
+  #loading .spin{width:46px;height:46px;border:4px solid rgba(255,255,255,.25);
+       border-top-color:#ffd54a;border-radius:50%;animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  #loading .txt{font-size:15px;color:#eee}
 </style>
 </head>
 <body>
@@ -50,6 +57,7 @@
   <b>C</b> 视线回正沿轨迹 · <b>Shift</b> 加速 ·
   <b>滚轮</b> 调速度 · <b>R</b> 复位 · <b>Esc</b> 释放鼠标
 </div>
+<div id="loading"><div class="spin"></div><div class="txt" id="loadtxt">加载中…</div></div>
 <script>
 const cv = document.getElementById('cv');
 const hud = document.getElementById('hud');
@@ -67,6 +75,7 @@ function connect() {
       return;
     }
     const blob = new Blob([e.data], {type:'image/jpeg'});
+    if (loadingEl.style.display !== 'none') hideLoading();
     const url = URL.createObjectURL(blob);
     const img = new Image();
     img.onload = () => { ctx.drawImage(img, 0, 0, cv.width, cv.height); URL.revokeObjectURL(url); };
@@ -82,6 +91,20 @@ function connect() {
 connect();
 
 const send = (o) => ws && ws.readyState===1 && ws.send(JSON.stringify(o));
+const loadingEl = document.getElementById('loading');
+let loadShownAt = 0;
+function showLoading(txt) {
+  loadShownAt = performance.now();
+  document.getElementById('loadtxt').textContent = txt || '加载中…';
+  loadingEl.style.display = 'flex';
+  clearTimeout(showLoading._fs);
+  showLoading._fs = setTimeout(hideLoading, 30000);
+}
+function hideLoading() {
+  if (loadingEl.style.display === 'none') return;
+  const remain = 400 - (performance.now() - loadShownAt);
+  setTimeout(() => { loadingEl.style.display = 'none'; }, remain > 0 ? remain : 0);
+}
 const kbtn = {};
 document.querySelectorAll('[data-k]').forEach((b) => {
   kbtn[b.dataset.k] = b;
@@ -103,7 +126,10 @@ function buildMaps(m) {
     const b = document.createElement('button');
     b.textContent = '🗺 ' + (m.labels && m.labels[i] ? m.labels[i] + ' · ' : '') + nm;
     if (i === m.active) b.classList.add('on');
-    b.addEventListener('click', () => send({t:'map', i}));
+    b.addEventListener('click', () => {
+      showLoading('加载中: ' + (m.labels && m.labels[i] ? m.labels[i] + ' · ' : '') + nm + ' …');
+      send({t:'map', i});
+    });
     bar.appendChild(b);
   });
 }
