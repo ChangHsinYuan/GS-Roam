@@ -22,10 +22,40 @@
   #pad [data-k=w]{grid-area:w}#pad [data-k=a]{grid-area:a}
   #pad [data-k=s]{grid-area:s}#pad [data-k=d]{grid-area:d}
   #rotbar{margin-top:8px;display:flex;gap:12px;justify-content:center}
-  #mapbar{margin-top:8px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-  #mapbar button{width:auto;padding:0 16px;height:36px;font-size:14px;
-       border-radius:18px}
-  #mapbar button.on{background:#4ade80;color:#111;border-color:#4ade80}
+  #mapbar{margin-top:8px;width:min(96vw,920px)}
+  .mpanel{background:rgba(15,17,22,.72);backdrop-filter:blur(10px);
+       border:1px solid rgba(255,255,255,.09);border-radius:14px;overflow:hidden}
+  .mhead{display:flex;align-items:center;gap:8px;padding:8px 14px;
+       border-bottom:1px solid rgba(255,255,255,.07)}
+  .mhead .t{font-size:12px;color:#9ca3af;letter-spacing:2px}
+  .mtabs{margin-left:auto;display:flex;gap:6px}
+  .mtabs button{height:26px;padding:0 12px;border-radius:13px;font-size:12px;
+       border:1px solid rgba(255,255,255,.16);background:transparent;color:#bbb;
+       cursor:pointer;transition:all .15s}
+  .mtabs button:hover{border-color:#ffd54a;color:#ffd54a}
+  .mtabs button.on{background:#ffd54a;color:#111;border-color:#ffd54a}
+  .mscroll{max-height:300px;overflow-y:auto;padding:8px}
+  .mscroll::-webkit-scrollbar{width:8px}
+  .mscroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,.15);border-radius:4px}
+  .grp{border-radius:10px;margin-bottom:6px;background:rgba(255,255,255,.035);
+       border:1px solid rgba(255,255,255,.05)}
+  .grp-h{display:flex;align-items:center;gap:8px;width:100%;padding:9px 12px;
+       background:none;border:none;color:#e5e7eb;font:bold 13px monospace;
+       cursor:pointer;text-align:left;border-radius:10px}
+  .grp-h:hover{background:rgba(255,255,255,.05)}
+  .chev{font-size:10px;color:#9ca3af;transition:transform .2s}
+  .grp.open .chev{transform:rotate(90deg)}
+  .gcnt{margin-left:auto;font-size:11px;font-weight:normal;color:#9ca3af;
+       background:rgba(255,255,255,.08);padding:1px 9px;border-radius:9px}
+  .grp-body{display:grid;grid-template-rows:0fr;transition:grid-template-rows .22s ease}
+  .grp.open .grp-body{grid-template-rows:1fr}
+  .grp-body>div{overflow:hidden;display:flex;flex-wrap:wrap;gap:6px;padding:0 10px}
+  .grp.open .grp-body>div{padding:6px 10px 10px}
+  #mapbar .chip{padding:0 14px;height:32px;font-size:13px;border-radius:16px;
+       border:1px solid #555;background:rgba(0,0,0,.4);color:#ddd;cursor:pointer;
+       transition:all .15s}
+  #mapbar .chip:hover{border-color:#ffd54a;color:#ffd54a;transform:translateY(-1px)}
+  #mapbar .chip.on{background:#4ade80;color:#111;border-color:#4ade80}
   #loading{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;
        flex-direction:column;align-items:center;justify-content:center;z-index:99;
        gap:14px;cursor:wait}
@@ -119,19 +149,77 @@ document.querySelectorAll('[data-k]').forEach((b) => {
   b.addEventListener('pointerleave', () => press(false));
 });
 const lightKey = (k) => { const b=kbtn[k]; if(b) b.classList.toggle('on', !!keys[k]); };
+let groupMode = localStorage.getItem('gsr_groupMode') || 'dataset';
+let expanded = new Set(JSON.parse(localStorage.getItem('gsr_expanded') || '[]'));
+let lastMaps = null;
 function buildMaps(m) {
+  lastMaps = m;
   const bar = document.getElementById('mapbar');
   bar.innerHTML = '';
-  m.names.forEach((nm, i) => {
+  const panel = document.createElement('div'); panel.className = 'mpanel';
+  const head = document.createElement('div'); head.className = 'mhead';
+  head.innerHTML = '<span class="t">地图 ' + m.names.length + '</span>';
+  const tabs = document.createElement('div'); tabs.className = 'mtabs';
+  [['dataset','按数据集'],['method','按方法']].forEach(([k, txt]) => {
     const b = document.createElement('button');
-    b.textContent = '🗺 ' + (m.labels && m.labels[i] ? m.labels[i] + ' · ' : '') + nm;
-    if (i === m.active) b.classList.add('on');
+    b.textContent = txt;
+    if (groupMode === k) b.classList.add('on');
     b.addEventListener('click', () => {
-      showLoading('加载中: ' + (m.labels && m.labels[i] ? m.labels[i] + ' · ' : '') + nm + ' …');
-      send({t:'map', i});
+      if (groupMode === k) return;
+      groupMode = k; localStorage.setItem('gsr_groupMode', k);
+      buildMaps(lastMaps);
     });
-    bar.appendChild(b);
+    tabs.appendChild(b);
   });
+  head.appendChild(tabs); panel.appendChild(head);
+  const scroll = document.createElement('div'); scroll.className = 'mscroll';
+  const info = m.names.map((nm, i) => {
+    const lb = (m.labels && m.labels[i]) || '';
+    const hay = lb + ' ' + nm;
+    const ds = /waymo/i.test(hay) ? 'Waymo' : (/official|kitti/i.test(hay) ? 'KITTI' : '其他');
+    const meth = /street\s*gaussians/i.test(lb) ? 'Street Gaussians'
+               : /diskchungs/i.test(lb) ? 'DiskChunGS' : '其他';
+    return { nm, lb, ds, meth };
+  });
+  const gkeys = groupMode === 'dataset'
+    ? [['KITTI','KITTI 数据集'], ['Waymo','Waymo 数据集'], ['其他','其他']]
+    : [['DiskChunGS','DiskChunGS'], ['Street Gaussians','Street Gaussians'], ['其他','其他']];
+  const anyOpen = [...expanded].some(k => k.startsWith(groupMode + ':'));
+  gkeys.forEach(([key, title]) => {
+    const idxs = info.map((x, i) => (groupMode === 'dataset' ? x.ds : x.meth) === key ? i : -1)
+                     .filter(i => i >= 0);
+    if (!idxs.length) return;
+    const gkey = groupMode + ':' + key;
+    const open = expanded.has(gkey) || (!anyOpen && idxs.includes(m.active));
+    const grp = document.createElement('div'); grp.className = 'grp' + (open ? ' open' : '');
+    const h = document.createElement('button'); h.className = 'grp-h';
+    h.innerHTML = '<span class="chev">▶</span><span>' + title + '</span>'
+                + '<span class="gcnt">' + idxs.length + '</span>';
+    h.addEventListener('click', () => {
+      grp.classList.toggle('open');
+      if (grp.classList.contains('open')) expanded.add(gkey); else expanded.delete(gkey);
+      localStorage.setItem('gsr_expanded', JSON.stringify([...expanded]));
+    });
+    const body = document.createElement('div'); body.className = 'grp-body';
+    const inner = document.createElement('div');
+    idxs.forEach(i => {
+      const b = document.createElement('button'); b.className = 'chip';
+      b.textContent = '🗺 ' + (info[i].lb ? info[i].lb + ' · ' : '') + info[i].nm;
+      if (i === m.active) b.classList.add('on');
+      b.addEventListener('click', () => {
+        showLoading('加载中: ' + (info[i].lb ? info[i].lb + ' · ' : '') + info[i].nm + ' …');
+        send({t:'map', i});
+      });
+      inner.appendChild(b);
+    });
+    body.appendChild(inner);
+    grp.appendChild(h); grp.appendChild(body);
+    scroll.appendChild(grp);
+  });
+  panel.appendChild(scroll);
+  bar.appendChild(panel);
+  const on = panel.querySelector('.chip.on');
+  if (on) on.scrollIntoView({block:'nearest'});
 }
 addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
