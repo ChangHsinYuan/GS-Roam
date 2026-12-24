@@ -85,7 +85,8 @@
   <b>Q/E</b> 降/升 · <b>左键拖</b> 转视角 ·
   <b>X/Y/Z+拖动</b> 绕世界X/Y/Z轴转 · <b>T</b> 轨迹/自由模式 ·
   <b>C</b> 视线回正沿轨迹 · <b>Shift</b> 加速 ·
-  <b>滚轮</b> 调速度 · <b>R</b> 复位 · <b>Esc</b> 释放鼠标
+  <b>滚轮</b> 调速度 · <b>R</b> 复位 · <b>Esc</b> 释放鼠标 ·
+  <b>G</b> 步行模式(重力+碰撞, 需语义图) · <b>空格</b> 跳跃
 </div>
 <div id="loading"><div class="spin"></div><div class="txt" id="loadtxt">加载中…</div></div>
 <script>
@@ -94,6 +95,7 @@ const hud = document.getElementById('hud');
 const ctx = cv.getContext('2d');
 let ws, keys = {}, speed = 1.5, fps = 0, lastT = 0, locked = false, n = 0;
 let trajMode = true;  // 服务端默认轨迹引导(有 --traj 时), 按 T 切换
+let walkMode = false; // 步行模式(G): 本地显示用, 服务端为准
 
 function connect() {
   ws = new WebSocket((location.protocol==='https:'?'wss://':'ws://') + location.host + '/ws');
@@ -113,7 +115,8 @@ function connect() {
     const now = performance.now();
     if (lastT) { const f = 1000/(now-lastT); fps = fps? fps*0.9+f*0.1 : f; }
     lastT = now;
-    if (++n % 6 === 0) hud.textContent = 'FPS ' + fps.toFixed(1) + ' | 速度 ' + speed.toFixed(1) + ' m/s | 模式: ' + (trajMode ? '轨迹引导(W沿切线)' : '自由飞行')
+    if (++n % 6 === 0) hud.textContent = 'FPS ' + fps.toFixed(1) + ' | 速度 ' + speed.toFixed(1) + ' m/s | 模式: '
+        + (walkMode ? '步行(WASD移动·空格跳·Shift跑)' : (trajMode ? '轨迹引导(W沿切线)' : '自由飞行'))
         + (locked ? '' : '\n点击画面锁定鼠标');
   };
   ws.onclose = () => { hud.textContent = '连接断开, 3s后重连'; setTimeout(connect, 3000); };
@@ -224,17 +227,22 @@ function buildMaps(m) {
 addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   if (k==='shift') { send({t:'boost', v:5}); return; }
-  if (k==='t' && !keys.t) { keys.t=1; trajMode=!trajMode; send({t:'mode'}); return; }
+  if (k==='t' && !keys.t) { keys.t=1; trajMode=!trajMode; walkMode=false; send({t:'mode'}); return; }
+  if (k==='g' && !keys.g) { keys.g=1; walkMode=!walkMode; lightKey(k);
+    send({t:'kd', k}); showLoading('正在构建碰撞体…'); return; }
+  if (k===' ') { e.preventDefault();
+    if (!keys[' ']) { keys[' ']=1; send({t:'kd', k:' '}); } return; }
   if ('wasdqexyzcjl'.includes(k) && !keys[k]) { keys[k]=1; send({t:'kd', k}); lightKey(k); }
   if (k==='r') send({t:'reset'});
 });
 addEventListener('keyup', (e) => {
   const k = e.key.toLowerCase();
   if (k==='shift') { send({t:'boost', v:1}); return; }
+  if (k===' ') { delete keys[' ']; send({t:'ku', k:' '}); return; }
   if (keys[k]) { delete keys[k]; send({t:'ku', k}); lightKey(k); }
 });
 addEventListener('blur', () => { keys={};
-  'wasdqexyzcjl'.split('').forEach(k=>send({t:'ku',k}));
+  'wasdqexyzcjlg '.split('').forEach(k=>send({t:'ku',k}));
   Object.values(kbtn).forEach(b=>b.classList.remove('on')); });
 
 cv.addEventListener('click', () => cv.requestPointerLock());

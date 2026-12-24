@@ -35,6 +35,138 @@ from websockets.asyncio.server import serve  # noqa: E402
 
 INDEX_HTML = (Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8")
 
+# ---------------------------------------------------------------------------
+# 步行模式物理: 从语义高斯(seg_vote.py 产物)烘焙地面高度图 + 障碍占用图.
+# 类词表与 scripts/seg_vote.py PALETTE_NP 一致(索引即 cls id):
+#   可行走面 = road/sidewalk; 障碍 = 车+建筑+栅栏; 细杆/植被/人 不参与.
+SEG_PALETTE = ["car", "truck", "bus", "van", "pedestrian", "person", "rider",
+               "bicycle", "motorcycle", "building", "house", "fence", "pole",
+               "traffic sign", "traffic light", "road", "sidewalk",
+               "vegetation", "tree", "sky"]
+WALK_IDS = [SEG_PALETTE.index(c) for c in ("road", "sidewalk")]
+OBS_IDS = [SEG_PALETTE.index(c) for c in
+           ("car", "truck", "bus", "van", "building", "house", "fence")]
+WALK_RES = 0.35     # 网格分辨率(米)
+WALK_EYE = 1.7      # 眼高(米); odometry 数据为米制
+WALK_GRAV = 12.0    # 重力(略重于真实, 手感更扎实)
+WALK_JUMP = 4.5     # 起跳速度(≈0.84m 跳高)
+WALK_RADIUS = 0.45  # 玩家半径(米), 预膨胀进障碍图
+
+
+def _grid_shift(mask: np.ndarray, op: str):
+    """3x3 形态学(不绕边): op='min' 腐蚀 / 'max' 膨胀."""
+    p = np.pad(mask, 1, constant_values=(op == "min"))
+    out = p[1:-1, 1:-1].copy()
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            blk = p[dy:dy + mask.shape[0], dx:dx + mask.shape[1]]
+            if op == "min":
+                out &= blk
+            else:
+                out |= blk
+    return out
+
+
+def _grid_fill_nan(a: np.ndarray, iters: int = 200):
+    """nan 空洞由有效邻居均值逐轮内填(用于高度图平滑, 不改变可行走判定)."""
+    for _ in range(iters):
+        m = np.isnan(a)
+        if not m.any():
+            break
+        vs = np.where(m, 0.0, a)
+        valid = (~m).astype(np.float32)
+        pv, pk = np.pad(vs, 1), np.pad(valid, 1)
+        s = np.zeros_like(a)
+        k = np.zeros_like(a)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                s += pv[dy:dy + a.shape[0], dx:dx + a.shape[1]]
+                k += pk[dy:dy + a.shape[0], dx:dx + a.shape[1]]
+        a = np.where(m & (k > 0), s / np.maximum(k, 1.0), a)
+    return a
+
+
+def _grid_blur(a: np.ndarray, valid: np.ndarray, passes: int = 2):
+    """仅对有效区做 3x3 均值模糊(按有效邻居归一), 压路面重建噪声."""
+    for _ in range(passes):
+        pv = np.pad(np.where(valid, a, 0.0), 1)
+        pk = np.pad(valid.astype(np.float32), 1)
+        s = np.zeros_like(a)
+        k = np.zeros_like(a)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                s += pv[dy:dy + a.shape[0], dx:dx + a.shape[1]]
+                k += pk[dy:dy + a.shape[0], dx:dx + a.shape[1]]
+        a = np.where(valid, s / np.maximum(k, 1.0), a)
+    return a
+
+
+def build_walk_grids(xyz, cls, labeled, up_world):
+    """语义高斯 → 步行物理网格 dict(无可行走面时 None).
+
+    xyz (N,3) numpy; cls (N,) int 类id; labeled (N,) bool 有效标签掩码.
+    网格系: (u,v) 为与 up_world 垂直的水平正交基, 高程沿 w=up_world.
+    """
+    walk_m = labeled & np.isin(cls, WALK_IDS)
+    if int(walk_m.sum()) < 1000:
+        return None
+    obs_m = labeled & np.isin(cls, OBS_IDS)
+    w = np.asarray(up_world, dtype=np.float64)
+    w = w / np.linalg.norm(w)
+    a = np.array([1.0, 0.0, 0.0]) if abs(w[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(a, w)
+    u /= np.linalg.norm(u)
+    v = np.cross(w, u)
+    pu, pv, el = xyz @ u, xyz @ v, xyz @ w
+    # 可行走面范围(百分位裁掉远处语义飞点, 两米余量)
+    lo = np.percentile(np.stack([pu[walk_m], pv[walk_m]]), 0.2, axis=1) - 2.0
+    hi = np.percentile(np.stack([pu[walk_m], pv[walk_m]]), 99.8, axis=1) + 2.0
+    x0, y0 = float(lo[0]), float(lo[1])
+    nx = max(1, int(np.ceil((hi[0] - x0) / WALK_RES)))
+    ny = max(1, int(np.ceil((hi[1] - y0) / WALK_RES)))
+    if nx * ny > 30_000_000:
+        print("[!] 步行网格过大(%dx%d), 放弃" % (nx, ny), flush=True)
+        return None
+    ix = np.clip(((pu - x0) / WALK_RES).astype(np.int64), 0, nx - 1)
+    iy = np.clip(((pv - y0) / WALK_RES).astype(np.int64), 0, ny - 1)
+    flat = iy * nx + ix
+    sel = flat[walk_m]
+    cnt = np.bincount(sel, minlength=nx * ny).reshape(ny, nx)
+    hsum = np.bincount(sel, weights=el[walk_m],
+                       minlength=nx * ny).reshape(ny, nx)
+    # 路面基准高程: 格内均值 → 空洞内填(外推全场, 供几何补全参照)
+    hbase = _grid_fill_nan(
+        np.where(cnt > 0, hsum / np.maximum(cnt, 1), np.nan).astype(np.float32))
+    # 几何补全: 无任何语义标签 且 最低高斯贴地(|minz-路面|<1.5m)的格并入.
+    # 修复 DINO 遮挡漏检把路网切碎的问题(实测碎片 255→41, 连续面积×6.5);
+    # 有标签格不参与 → 建筑/树冠天然排除, 只召回真正被遮挡的地面.
+    minz = np.full(nx * ny, np.inf, dtype=np.float32)
+    np.minimum.at(minz, flat, el.astype(np.float32))
+    minz = minz.reshape(ny, nx)
+    labc = np.bincount(flat[labeled], minlength=nx * ny).reshape(ny, nx)
+    occ_raw = np.zeros(nx * ny, dtype=bool)
+    if obs_m.any():
+        occ_raw[flat[obs_m]] = True
+    occ_raw = occ_raw.reshape(ny, nx)
+    free = (labc == 0) & ~occ_raw
+    walkable = (cnt > 0) | (free & (np.abs(minz - hbase) < 1.5))
+    # 可行走面: 开运算去语义孤斑 → 强闭运算桥遮挡缺口
+    # (每轮 膨胀×2+腐蚀×1, 6轮净扩 ≈2m/桥接≈4m, 实测连续面积×6.5)
+    walkable = _grid_shift(_grid_shift(walkable, "min"), "max")
+    for _ in range(6):
+        walkable = _grid_shift(_grid_shift(
+            _grid_shift(walkable, "max"), "max"), "min")
+    walkable = _grid_shift(walkable, "max")
+    # 高度图: 基准场 + 有效区平滑(压路面重建噪声)
+    hmap = _grid_blur(hbase, walkable)
+    # 障碍图: 占用 → 开运算去噪点 → 按玩家半径膨胀
+    occ = occ_raw
+    occ = _grid_shift(_grid_shift(occ, "min"), "max")
+    for _ in range(max(1, int(round(WALK_RADIUS / WALK_RES)))):
+        occ = _grid_shift(occ, "max")
+    return dict(hmap=hmap, walkable=walkable, occ=occ,
+                x0=x0, y0=y0, nx=nx, ny=ny, u=u, v=v, w=w)
+
 
 class RoamSession:
     """单会话: 相机状态 + 按键表 + 渲染循环."""
@@ -69,6 +201,7 @@ class RoamSession:
         # 反向, W 按住时前进/倒退来回拉锯(鬼打墙). 参数化推进物理上不可能.
         self.traj = traj
         self.move_mode = "traj" if traj is not None else "free"
+        self.walk_vz = 0.0  # 步行模式竖直速度(沿 up_world)
         self.traj_right_sign = 1.0
         self.traj_s = 0.0    # 弧长(米, 恒速推进)
         self.traj_lat = 0.0  # 横向偏移(米, 沿切线垂向)
@@ -99,6 +232,10 @@ class RoamSession:
             self.traj_s = float(self.traj_cum[int(
                 np.linalg.norm(self.traj - self.cam.pos, axis=1).argmin())])
             self.traj_lat = 0.0
+        if self.move_mode == "walk":
+            g = self._walk_grids()
+            if g is not None:
+                self._walk_spawn(g)
 
     def switch_map(self, i: int):
         """切换地图(懒加载+缓存): 换场景/轨迹/起始机位, 回到轨迹模式起点."""
@@ -192,6 +329,18 @@ class RoamSession:
                 self.look_yaw = 0.0
                 self.look_pitch = 0.0
                 print("[i] 视线回正(沿轨迹切线)", flush=True)
+            elif msg["k"] == "g":
+                if self.move_mode == "walk":
+                    self.move_mode = "traj" if self.traj is not None else "free"
+                    if self.move_mode == "traj":
+                        self.resync_traj()
+                    print("[i] 移动模式 -> %s" % self.move_mode, flush=True)
+                else:
+                    g = self._walk_grids()
+                    if g is not None:
+                        self.move_mode = "walk"
+                        self._walk_spawn(g)
+                        print("[i] 移动模式 -> walk (GTA 步行: WASD+空格跳)", flush=True)
         elif t == "ku":
             self.keys.discard(msg["k"])
         elif t == "mouse":
@@ -245,6 +394,8 @@ class RoamSession:
                 self.traj_s = 0.0  # 到达终点后循环回起点, 按住W可持续巡游
             self.traj_lat = float(np.clip(self.traj_lat, -5.0, 5.0))
             self._apply_traj_pose()
+        elif self.move_mode == "walk":
+            self._step_walk(dt)
         else:
             # 自由模式: J/L 绕世界竖直轴旋转视角(与轨迹模式同一手感)
             yaw_rate = min(1.2 * self.boost, 3.0)
@@ -265,6 +416,128 @@ class RoamSession:
             if "e" in self.keys: mv += self.cam.up_world
             if "q" in self.keys: mv -= self.cam.up_world
             self.cam.move(mv, self.speed * self.boost * dt)
+
+    # ------------------------------------------------------------------
+    # 步行模式(GTA): 语义网格物理. 网格懒构建并缓存在 maps[i]["walk"].
+    # ------------------------------------------------------------------
+    def _walk_grids(self):
+        """当前地图步行网格(懒构建); 无语义标签图返回 None."""
+        m = self.maps[self.active]
+        if "walk" not in m:
+            m["walk"] = None
+            npz = Path(str(m["ply"]).replace(".ply", "_seg.npz"))
+            if not npz.exists():
+                print("[!] %s 无语义 npz, 步行模式不可用" % m["name"], flush=True)
+                return None
+            t0 = time.time()
+            d = np.load(npz)
+            xyz = self.scene.xyz.detach().cpu().numpy().astype(np.float64)
+            g = build_walk_grids(xyz, d["cls"], d["labeled"], self.cam.up_world)
+            m["walk"] = g
+            if g is not None:
+                print("[i] 步行网格 %dx%d 格(%.2fm): 可行走 %.1f%%, 障碍 %.1f%%, "
+                      "用时 %.1fs" % (g["nx"], g["ny"], WALK_RES,
+                                      100.0 * float(g["walkable"].mean()),
+                                      100.0 * float(g["occ"].mean()),
+                                      time.time() - t0), flush=True)
+        return m["walk"]
+
+    @staticmethod
+    def _walk_cell(g, pu, pv):
+        ix = int((pu - g["x0"]) / WALK_RES)
+        iy = int((pv - g["y0"]) / WALK_RES)
+        if not (0 <= ix < g["nx"] and 0 <= iy < g["ny"]):
+            return -1, -1
+        return ix, iy
+
+    def _walk_passable(self, g, pu, pv):
+        """可行走格 且 非障碍格; 出界/路沿外 = 空气墙."""
+        ix, iy = self._walk_cell(g, pu, pv)
+        if ix < 0:
+            return False
+        return bool(g["walkable"][iy, ix]) and not bool(g["occ"][iy, ix])
+
+    @staticmethod
+    def _walk_ground(g, pu, pv):
+        """双线性插值地面高程(沿 up_world); 越界按边缘钳制."""
+        fx = (pu - g["x0"]) / WALK_RES - 0.5
+        fy = (pv - g["y0"]) / WALK_RES - 0.5
+        ix, iy = int(math.floor(fx)), int(math.floor(fy))
+        tx, ty = fx - ix, fy - iy
+        h, nx, ny = g["hmap"], g["nx"], g["ny"]
+
+        def s(y, x):
+            return h[min(max(y, 0), ny - 1), min(max(x, 0), nx - 1)]
+        val = (s(iy, ix) * (1 - tx) * (1 - ty) + s(iy, ix + 1) * tx * (1 - ty)
+               + s(iy + 1, ix) * (1 - tx) * ty + s(iy + 1, ix + 1) * tx * ty)
+        return float(val)
+
+    def _walk_spawn(self, g):
+        """落到最近可行走格(眼位 = 地面高程 + 眼高)."""
+        u, v, w = g["u"], g["v"], g["w"]
+        pu, pv = float(self.cam.pos @ u), float(self.cam.pos @ v)
+        ix, iy = self._walk_cell(g, pu, pv)
+        if not (0 <= ix < g["nx"] and 0 <= iy < g["ny"]
+                and g["walkable"][iy, ix]):
+            cx = (pu - g["x0"]) / WALK_RES
+            cy = (pv - g["y0"]) / WALK_RES
+            idx = np.flatnonzero(g["walkable"])
+            if idx.size > 500_000:  # 大图抽样最近邻(0.35m 网格足够)
+                idx = idx[np.random.default_rng(0).choice(
+                    idx.size, 500_000, replace=False)]
+            cy2, cx2 = np.unravel_index(idx, g["walkable"].shape)
+            j = int(np.argmin((cx2 - cx) ** 2 + (cy2 - cy) ** 2))
+            iy, ix = int(cy2[j]), int(cx2[j])
+        pu = g["x0"] + (ix + 0.5) * WALK_RES
+        pv = g["y0"] + (iy + 0.5) * WALK_RES
+        ez = self._walk_ground(g, pu, pv) + WALK_EYE
+        self.cam.pos = pu * u + pv * v + ez * w
+        self.walk_vz = 0.0
+
+    def _step_walk(self, dt: float):
+        """GTA 步行: 视线自由, WASD 水平走(逐轴碰撞=沿墙滑动),
+        重力+空格跳, 路沿即空气墙, 眼位锁定地面高程+眼高."""
+        g = self._walk_grids()
+        if g is None:  # 无标签图退化
+            self.move_mode = "traj" if self.traj is not None else "free"
+            return
+        dt = min(dt, 0.1)  # 卡顿后 dt 尖峰防穿墙
+        self.cam.look(self.mouse[0], -self.mouse[1])
+        self.mouse = [0.0, 0.0]
+        u, v, w = g["u"], g["v"], g["w"]
+        f = self.cam.forward()
+        f = f - w * float(f @ w)
+        r = self.cam.right()
+        r = r - w * float(r @ w)
+        fn, rn = float(np.linalg.norm(f)), float(np.linalg.norm(r))
+        mv = np.zeros(3)
+        if "w" in self.keys and fn > 1e-6:
+            mv += f / fn
+        if "s" in self.keys and fn > 1e-6:
+            mv -= f / fn
+        if "d" in self.keys and rn > 1e-6:
+            mv += r / rn
+        if "a" in self.keys and rn > 1e-6:
+            mv -= r / rn
+        spd = min(self.speed, 3.5) * (2.2 if "shift" in self.keys else 1.0)
+        pu, pv = float(self.cam.pos @ u), float(self.cam.pos @ v)
+        du = float(mv @ u) * spd * dt
+        dv = float(mv @ v) * spd * dt
+        if self._walk_passable(g, pu + du, pv + dv):
+            pu += du
+            pv += dv
+        elif du and self._walk_passable(g, pu + du, pv):
+            pu += du  # 逐轴滑动: 贴墙前行不卡死
+        elif dv and self._walk_passable(g, pu, pv + dv):
+            pv += dv
+        if " " in self.keys and self.walk_vz == 0.0:
+            self.walk_vz = WALK_JUMP
+        self.walk_vz -= WALK_GRAV * dt
+        ez = float(self.cam.pos @ w) + self.walk_vz * dt
+        ground = self._walk_ground(g, pu, pv) + WALK_EYE
+        if ez <= ground:
+            ez, self.walk_vz = ground, 0.0
+        self.cam.pos = pu * u + pv * v + ez * w
 
     def _draw_traj(self, img):
         """把相机轨迹投影到画面(绿色折线+最近点标记), 提供移动指引.
