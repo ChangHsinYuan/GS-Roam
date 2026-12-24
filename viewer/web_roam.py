@@ -447,6 +447,7 @@ async def main():
         return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", Path(s).stem)]
     for p, lb in sorted(zip(args.ply, labels or [None]*len(args.ply)),
                         key=lambda x: _natkey(x[0])):
+        lb = None if lb in (None, "", "-") else lb
         pp = Path(p)
         tdir = pp.with_name(pp.stem + "_traj_c2w")
         poses = load_trajectory(str(tdir)) if tdir.is_dir() else None
