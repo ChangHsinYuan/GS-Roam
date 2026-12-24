@@ -6,6 +6,7 @@
       --device cuda:0
 """
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -63,6 +64,8 @@ def main():
     ap.add_argument("--blend", type=float, default=0.55)
     ap.add_argument("--depth-k", type=float, default=0.02)
     ap.add_argument("--depth-b", type=float, default=0.3)
+    ap.add_argument("--v2", action="store_true",
+                    help="精度增强: 逐掩码深度门控+近距加权+路面先验+邻域除斑")
     a = ap.parse_args()
 
     views = Path(a.views)
@@ -106,8 +109,9 @@ def main():
         boxes, logits, phrases = predict(
             model=dino, image=image_tensor, caption=PROMPT,
             box_threshold=a.box_thr, text_threshold=a.text_thr)
-        H_img, W_img = image_source.shape[1:3] if False else img_rgb.shape[:2]
-        lab = np.zeros((H_img, W_img), dtype=np.int32)  # 0=无标签, j+1=类j
+        H_img, W_img = img_rgb.shape[:2]
+        inst = np.zeros((H_img, W_img), dtype=np.int32)  # 0=无; v2=实例id, v1=类id+1
+        inst_stats = []  # v2: (cls_id, 深度中位, 门限, 票权)
 
         if boxes.shape[0]:
             b = boxes.numpy()  # (M,4) cx,cy,w,h 归一化
@@ -126,7 +130,25 @@ def main():
                     continue
                 m, _, _ = predictor.predict(
                     box=xyxy[j], multimask_output=False)
-                lab[m[0] > 0] = cls_id + 1
+                mm = m[0] > 0
+                if a.v2:
+                    # 按类分治门控: 大面类走全局软门控(等权),
+                    # 紧凑物体类走掩码中位数门控(近距加权, 专治外溢)
+                    if cls_id in SURF:
+                        inst[mm] = len(inst_stats) + 1
+                        inst_stats.append((cls_id, 0.0, 0.0, 1.0, 0))
+                        continue
+                    px = dep[mm]
+                    px = px[px > 0]
+                    if px.size < 12:
+                        continue  # 空掩码/纯天空壳
+                    med = float(np.median(px))
+                    mad = float(np.median(np.abs(px - med))) * 1.4826
+                    inst[mm] = len(inst_stats) + 1
+                    inst_stats.append((cls_id, med, max(3.0 * mad, 0.4),
+                                       1.0 + 2.0 * math.exp(-med / 20.0), 1))
+                else:
+                    inst[mm] = cls_id + 1
 
         # 高斯投影投票
         w2c = np.linalg.inv(c2ws[i])
@@ -136,14 +158,28 @@ def main():
         u = np.round(pc[:, 0] * fx / np.maximum(z, 1e-6) + cx).astype(int)
         vv = np.round(pc[:, 1] * fy / np.maximum(z, 1e-6) + cy).astype(int)
         inb = valid & (u >= 0) & (u < W) & (vv >= 0) & (vv < H)
-        ui, vi = u[inb], vv[inb]
-        zi = z[inb]
+        gidx_all = np.where(inb)[0]
+        ui, vi, zi = u[inb], vv[inb], z[inb]
         dpx = dep[vi, ui]
         ok = (dpx > 0) & (np.abs(zi - dpx) < tau_k * np.maximum(dpx, 1) + tau_b)
-        cls = lab[vi[ok], ui[ok]] - 1
-        hit = cls >= 0
-        idx = np.where(inb)[0][ok][hit]
-        np.add.at(votes, (idx, cls[hit]), 1.0)
+        if a.v2:
+            # 两级门控: 像素级软门控已粗筛(ok), 此处按类施加精细门控
+            gi = inst[vi[ok], ui[ok]]
+            ga, za, da = gidx_all[ok], zi[ok], dpx[ok]
+            for k, (cid, med, gate, wgt, mode) in enumerate(inst_stats, 1):
+                sel = gi == k
+                if not sel.any():
+                    continue
+                if mode == 0:  # 大面: 全局软门控(像素级, v1 同款)
+                    good = np.abs(za - da) < tau_k * np.maximum(da, 1) + tau_b
+                else:  # 物体: 掩码中位数 ±3MAD
+                    good = np.abs(za - med) < gate
+                np.add.at(votes, (ga[sel & good], cid), wgt)
+        else:
+            cls = inst[vi[ok], ui[ok]] - 1
+            hit = cls >= 0
+            idx = gidx_all[ok][hit]
+            np.add.at(votes, (idx, cls[hit]), 1.0)
         if i % 10 == 0:
             known = (votes.sum(1) > 0).mean()
             print(f"[{i+1}/{n_views}] 已标注比例 {known:.1%}", flush=True)
@@ -152,6 +188,31 @@ def main():
     conf = votes.max(1)
     labeled = (votes.sum(1) > 0)
     print(f"投票标注: {labeled.mean():.1%}", flush=True)
+
+    # [v2] 路面平面先验: 贴地且投过路面票的"建筑/植被/围栏"纠正回路面
+    # (DINO 常把图像底部路面误判成建筑/围栏, 用全局几何收尾)
+    share = None  # 路面票占比, 存入 npz 便于后续调先验阈值
+    if a.v2:
+        RW = [PALETTE_NP.index("road"), PALETTE_NP.index("sidewalk")]
+        rmask = labeled & np.isin(cls_id, RW)
+        if rmask.sum() > 1000:
+            P = xyz[rmask].astype(np.float64)
+            c0 = P.mean(0)
+            for _ in range(2):
+                _, _, vt = np.linalg.svd(P - c0, full_matrices=False)
+                n = vt[2]
+                e = (P - c0) @ n
+                keep = np.abs(e - np.median(e)) < 1.0
+                P, c0 = P[keep], P[keep].mean(0)
+            med_e = float(np.median((xyz[rmask] - c0) @ n))
+            share = votes[:, RW].sum(1) / np.maximum(votes.sum(1), 1e-9)
+            susp = labeled & np.isin(
+                cls_id, [PALETTE_NP.index(c) for c in
+                         ("building", "house", "vegetation", "tree", "fence")])
+            fix = susp & (np.abs((xyz - c0) @ n - med_e) < 0.45) & (share > 0.12)
+            if fix.any():
+                cls_id[fix] = RW[0]
+                print(f"[v2] 路面先验纠正 {int(fix.sum())} 个贴地误标点", flush=True)
 
     # kNN 邻域传播: 未标注点采纳近邻多数类(天空除外, 它是贴相机壳会污染)
     from scipy.spatial import cKDTree
@@ -177,6 +238,36 @@ def main():
         good = labeled & (cls_id != SKY)
         print(f"  传播轮{rnd+1}: 标注 {labeled.mean():.1%}", flush=True)
 
+    # [v2] 邻域除斑: 物体类的孤点/外溢残渣(近邻同类占比<25%) -> 采纳邻域
+    # 多数类(需>=60%一致)或除标; 细长结构(pole/fence)不参与, 会被误杀
+    if a.v2:
+        OBJ = [PALETTE_NP.index(c) for c in (
+            "car", "truck", "bus", "van", "pedestrian", "person", "rider",
+            "bicycle", "motorcycle", "traffic sign", "traffic light")]
+        obj_pts = np.where(labeled & np.isin(cls_id, OBJ))[0]
+        if len(obj_pts):
+            tree = cKDTree(xyz32)
+            d, idx = tree.query(xyz32[obj_pts], k=17, distance_upper_bound=1.2)
+            nb = idx[:, 1:]  # 去掉自身
+            vnb = np.isfinite(d[:, 1:]) & labeled[np.where(nb < N, nb, 0)]
+            nb_c = cls_id[np.where(vnb, nb, 0)]
+            same = (nb_c == cls_id[obj_pts][:, None]) & vnb
+            frac = same.sum(1) / np.maximum(vnb.sum(1), 1)
+            n_adopt = n_drop = 0
+            for j in np.where(frac < 0.25)[0]:
+                cand = nb_c[j][vnb[j]]
+                if len(cand):
+                    cnt = np.bincount(cand, minlength=len(PALETTE))
+                    top = cnt.argmax()
+                    if cnt[top] >= 0.6 * len(cand):
+                        cls_id[obj_pts[j]] = top
+                        n_adopt += 1
+                        continue
+                labeled[obj_pts[j]] = False
+                n_drop += 1
+            print(f"[v2] 邻域除斑: 检查 {len(obj_pts)}, 采纳 {n_adopt}, 除标 {n_drop}",
+                  flush=True)
+
     print(f"最终标注: {labeled.mean():.1%}  类别分布:", flush=True)
     for k in range(len(PALETTE)):
         c = (cls_id == k) & labeled
@@ -198,8 +289,12 @@ def main():
     v_out["f_dc_2"] = dc_out[:, 2].astype(np.float32)
     ply_out = PlyData([PlyElement.describe(v_out, "vertex")])
     ply_out.write(a.out)
-    np.savez(a.out.replace(".ply", "_seg.npz"), cls=cls_id, conf=conf,
-             labeled=labeled)
+    if share is not None:
+        np.savez(a.out.replace(".ply", "_seg.npz"), cls=cls_id, conf=conf,
+                 labeled=labeled, road_share=share.astype(np.float32))
+    else:
+        np.savez(a.out.replace(".ply", "_seg.npz"), cls=cls_id, conf=conf,
+                 labeled=labeled)
     print(f"SEGVOTE_OK -> {a.out}")
 
 
@@ -207,6 +302,11 @@ PALETTE_NP = ["car", "truck", "bus", "van", "pedestrian", "person", "rider",
               "bicycle", "motorcycle", "building", "house", "fence", "pole",
               "traffic sign", "traffic light", "road", "sidewalk",
               "vegetation", "tree", "sky"]
+
+# 大纵深面类: 掩码深度天然弥散, 中位数门控会失真 -> 用全局软门控+等权
+SURF_CLASSES = {"building", "house", "fence", "road", "sidewalk",
+                "vegetation", "tree"}
+SURF = {PALETTE_NP.index(c) for c in SURF_CLASSES}
 
 ALIAS = {"wall": "building", "facade": "building", "window": "building",
          "garage": "building", "curb": "sidewalk", "lane marking": "road",
