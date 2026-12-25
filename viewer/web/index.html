@@ -112,6 +112,7 @@ let ws, keys = {}, speed = 1.5, fps = 0, lastT = 0, locked = false, n = 0;
 let trajMode = true;  // 服务端默认轨迹引导(有 --traj 时), 按 T 切换
 let walkMode = false; // 步行模式(G): 本地显示用, 服务端为准
 let gstate = null;    // 服务端周期广播的游戏状态(位置/任务/小地图)
+let bakeWaiting = false; // V/G 后等碰撞体就绪再撤加载遮罩
 let miniImg = null, miniEpoch = 0;
 const micv = document.getElementById('micv'), mictx = micv.getContext('2d');
 const missionEl = document.getElementById('mission');
@@ -162,6 +163,7 @@ function drawMini() {
 
 function handleState(m) {
   gstate = m;
+  if (bakeWaiting && m.ready) { bakeWaiting = false; hideLoading(); }
   if (m.mini && !miniImg) { miniImg = new Image(); miniImg.src = '/mini?e=' + (++miniEpoch); }
   const inGame = m.mode === 'walk' || m.mode === 'drive';
   document.getElementById('mini').style.display = inGame ? 'block' : 'none';
@@ -187,7 +189,7 @@ function connect() {
       return;
     }
     const blob = new Blob([e.data], {type:'image/jpeg'});
-    if (loadingEl.style.display !== 'none') hideLoading();
+    if (loadingEl.style.display !== 'none' && !bakeWaiting) hideLoading();
     const url = URL.createObjectURL(blob);
     const img = new Image();
     img.onload = () => { ctx.drawImage(img, 0, 0, cv.width, cv.height); URL.revokeObjectURL(url); };
@@ -312,9 +314,9 @@ addEventListener('keydown', (e) => {
   if (k==='shift') { send({t:'boost', v:5}); return; }
   if (k==='t' && !keys.t) { keys.t=1; trajMode=!trajMode; walkMode=false; send({t:'mode'}); return; }
   if (k==='g' && !keys.g) { keys.g=1; walkMode=!walkMode; lightKey(k);
-    send({t:'kd', k}); showLoading('正在构建碰撞体…'); return; }
+    send({t:'kd', k}); bakeWaiting = true; showLoading('正在构建碰撞体…'); return; }
   if (k==='v' && !keys.v) { keys.v=1; lightKey(k); send({t:'kd', k});
-    if (!walkMode) showLoading('正在构建碰撞体…'); return; }
+    bakeWaiting = true; showLoading('正在构建碰撞体…(首次约10-30秒)'); return; }
   if (k===' ') { e.preventDefault();
     if (!keys[' ']) { keys[' ']=1; send({t:'kd', k:' '}); } return; }
   if ('wasdqexyzcjl'.includes(k) && !keys[k]) { keys[k]=1; send({t:'kd', k}); lightKey(k); }

@@ -11,6 +11,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -226,6 +227,9 @@ class RoamSession:
         self.orbit_pitch = 0.34
         self.missions = None   # {"pu":[...], "pv":[...], "done":int}
         self.mission_flash = 0.0
+        # 烘焙意图记忆: 网格后台构建期间按了 V/G, 烘完自动进入对应模式
+        self._want_vehicle = False
+        self._want_walk = False
         self.traj_right_sign = 1.0
         self.traj_s = 0.0    # 弧长(米, 恒速推进)
         self.traj_lat = 0.0  # 横向偏移(米, 沿切线垂向)
@@ -279,6 +283,8 @@ class RoamSession:
         self.look_yaw = 0.0
         self.look_pitch = 0.0
         self.move_mode = "traj" if self.traj is not None else "free"
+        self._want_vehicle = self._want_walk = False
+        self._ensure_walk_built(i)  # 后台预热碰撞网格, 按V/G免等
         if self.traj is not None:
             seg = np.linalg.norm(np.diff(self.traj, axis=0), axis=1)
             self.traj_cum = np.concatenate([[0.0], np.cumsum(seg)])
@@ -358,6 +364,7 @@ class RoamSession:
                     self.move_mode = "traj" if self.traj is not None else "free"
                     if self.move_mode == "traj":
                         self.resync_traj()
+                    self._want_walk = False
                     print("[i] 移动模式 -> %s" % self.move_mode, flush=True)
                 else:
                     g = self._walk_grids()
@@ -365,11 +372,15 @@ class RoamSession:
                         self.move_mode = "walk"
                         self._walk_spawn(g)
                         print("[i] 移动模式 -> walk (GTA 步行: WASD+空格跳)", flush=True)
+                    else:
+                        self._want_walk = True
+                        print("[i] 碰撞体构建中, 就绪后自动进入步行", flush=True)
             elif msg["k"] == "v":
                 if self.move_mode == "drive":
                     self.move_mode = "traj" if self.traj is not None else "free"
                     if self.move_mode == "traj":
                         self.resync_traj()
+                    self._want_vehicle = False
                     print("[i] 移动模式 -> %s (下车)" % self.move_mode, flush=True)
                 else:
                     g = self._walk_grids()
@@ -377,6 +388,10 @@ class RoamSession:
                         self.move_mode = "drive"
                         self._drive_spawn(g)
                         print("[i] 移动模式 -> drive (W油门 S刹车/倒车 A/D转向 空格手刹)", flush=True)
+                    else:
+                        self._want_vehicle = True
+                        self._want_walk = False
+                        print("[i] 碰撞体构建中, 就绪后自动上车", flush=True)
         elif t == "ku":
             self.keys.discard(msg["k"])
         elif t == "mouse":
@@ -459,29 +474,60 @@ class RoamSession:
     # 步行模式(GTA): 语义网格物理. 网格懒构建并缓存在 maps[i]["walk"].
     # ------------------------------------------------------------------
     def _walk_grids(self):
-        """当前地图步行网格(懒构建); 无语义标签图返回 None."""
+        """当前地图步行网格(后台线程构建, 不阻塞事件循环); 未就绪返回 None."""
         m = self.maps[self.active]
         if "walk" not in m:
+            self._ensure_walk_built(self.active)
+        return m.get("walk")
+
+    def _ensure_walk_built(self, i: int):
+        """为地图 i 启动后台烘焙线程(幂等); 完成时按意图自动上车/步行."""
+        m = self.maps[i]
+        if m.get("walk") is not None or m.get("baking"):
+            return
+        if not Path(str(m["ply"]).replace(".ply", "_seg.npz")).exists():
+            print("[!] %s 无语义 npz, 步行/驾驶不可用" % m["name"], flush=True)
             m["walk"] = None
-            npz = Path(str(m["ply"]).replace(".ply", "_seg.npz"))
-            if not npz.exists():
-                print("[!] %s 无语义 npz, 步行模式不可用" % m["name"], flush=True)
-                return None
-            t0 = time.time()
-            d = np.load(npz)
-            xyz = self.scene.xyz.detach().cpu().numpy().astype(np.float64)
-            g = build_walk_grids(xyz, d["cls"], d["labeled"], self.cam.up_world)
-            m["walk"] = g
-            if g is not None:
-                print("[i] 步行网格 %dx%d 格(%.2fm): 可行走 %.1f%%, 障碍 %.1f%%, "
-                      "用时 %.1fs" % (g["nx"], g["ny"], WALK_RES,
-                                      100.0 * float(g["walkable"].mean()),
-                                      100.0 * float(g["occ"].mean()),
-                                      time.time() - t0), flush=True)
-                m["mini"] = self._bake_minimap(g, self.traj)
-                self._gen_missions(g)
-                print("[i] 小地图+任务链(%d点)就绪" % MISSION_N, flush=True)
-        return m["walk"]
+            return
+        m["baking"] = True
+
+        def work():
+            try:
+                t0 = time.time()
+                d = np.load(Path(str(m["ply"]).replace(".ply", "_seg.npz")))
+                xyz = m["scene"].xyz.detach().cpu().numpy().astype(np.float64)
+                g = build_walk_grids(xyz, d["cls"], d["labeled"],
+                                     self.cam.up_world)
+                if g is not None:
+                    mini = self._bake_minimap(g, m.get("pts"))
+                    # missions 仅当该图仍为当前活跃图时才接管会话状态
+                    if self.active == i:
+                        self._gen_missions(g)
+                    m["mini"] = mini
+                    m["walk"] = g
+                    print("[i] %s 步行网格 %dx%d(%.2fm): 可行走 %.1f%%, "
+                          "障碍 %.1f%%, 用时 %.1fs"
+                          % (m["name"], g["nx"], g["ny"], WALK_RES,
+                             100.0 * float(g["walkable"].mean()),
+                             100.0 * float(g["occ"].mean()),
+                             time.time() - t0), flush=True)
+            except Exception as exc:
+                print("[!] %s 烘焙失败 %r" % (m["name"], exc), flush=True)
+            finally:
+                m["baking"] = False
+            # 烘完按意图进入模式(仅当前活跃图)
+            if self.active == i and self.maps[i].get("walk") is not None:
+                if self._want_vehicle and self.move_mode not in ("walk", "drive"):
+                    self.move_mode = "drive"
+                    self._drive_spawn(self.maps[i]["walk"])
+                    print("[i] 碰撞体就绪, 自动上车", flush=True)
+                elif self._want_walk and self.move_mode != "walk":
+                    self.move_mode = "walk"
+                    self._walk_spawn(self.maps[i]["walk"])
+                    print("[i] 碰撞体就绪, 自动步行", flush=True)
+                self._want_vehicle = self._want_walk = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
     def _walk_cell(g, pu, pv):
@@ -780,9 +826,11 @@ class RoamSession:
     def game_state(self):
         """周期广播的游戏状态(客户端画小地图/HUD)."""
         st = {"t": "state", "mode": self.move_mode}
+        m = self.maps[self.active]
+        st["ready"] = m.get("walk") is not None
+        st["baking"] = bool(m.get("baking"))
         if self.move_mode == "drive":
             st["kmh"] = abs(self.drive_v) * 3.6
-        m = self.maps[self.active]
         g = m.get("walk")
         if self.move_mode in ("walk", "drive") and g is not None:
             pu, pv = float(self.cam.pos @ g["u"]), float(self.cam.pos @ g["v"])
@@ -1073,6 +1121,7 @@ async def main():
         else:
             sky_bg = None
     SESS.sky_bg = sky_bg
+    SESS._ensure_walk_built(0)  # 开机后台预热首图碰撞网格
 
     async with serve(handler, args.host, args.port, process_request=http_handler,
                      max_size=None):
