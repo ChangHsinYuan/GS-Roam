@@ -63,12 +63,26 @@
        border-top-color:#ffd54a;border-radius:50%;animation:spin .8s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
   #loading .txt{font-size:15px;color:#eee}
+  #mini{position:absolute;right:12px;bottom:12px;width:200px;height:200px;
+        border:1px solid rgba(255,255,255,.25);border-radius:10px;overflow:hidden;
+        background:#000;display:none;box-shadow:0 4px 18px rgba(0,0,0,.5)}
+  #mini canvas{width:100%;height:100%;display:block}
+  #mission{position:absolute;left:50%;top:14px;transform:translateX(-50%);
+        background:rgba(0,0,0,.62);padding:7px 18px;border-radius:20px;
+        font-size:14px;color:#ffd54a;pointer-events:none;white-space:nowrap;
+        border:1px solid rgba(255,213,74,.35)}
+  #banner{position:absolute;left:50%;top:38%;transform:translate(-50%,-50%);
+        font:bold 30px monospace;color:#4ade80;text-shadow:0 0 14px rgba(74,222,128,.7);
+        pointer-events:none;opacity:0;transition:opacity .3s;letter-spacing:3px}
 </style>
 </head>
 <body>
 <div id="wrap">
   <canvas id="cv" width="1241" height="376"></canvas>
   <div id="hud">点击画面锁定鼠标开始漫游</div>
+  <div id="mission" style="display:none"></div>
+  <div id="banner">✔ 任务完成</div>
+  <div id="mini"><canvas id="micv" width="200" height="200"></canvas></div>
   <div id="pad">
     <button data-k="w">W</button>
     <button data-k="a">A</button><button data-k="s">S</button><button data-k="d">D</button>
@@ -86,7 +100,8 @@
   <b>X/Y/Z+拖动</b> 绕世界X/Y/Z轴转 · <b>T</b> 轨迹/自由模式 ·
   <b>C</b> 视线回正沿轨迹 · <b>Shift</b> 加速 ·
   <b>滚轮</b> 调速度 · <b>R</b> 复位 · <b>Esc</b> 释放鼠标 ·
-  <b>G</b> 步行模式(重力+碰撞, 需语义图) · <b>空格</b> 跳跃
+  <b>G</b> 步行模式(重力+碰撞, 需语义图) · <b>空格</b> 跳跃 ·
+  <b>V</b> 上车驾驶(W油门·S刹车/倒车·A/D转向·空格手刹) · 小地图黄点=任务目标
 </div>
 <div id="loading"><div class="spin"></div><div class="txt" id="loadtxt">加载中…</div></div>
 <script>
@@ -96,6 +111,68 @@ const ctx = cv.getContext('2d');
 let ws, keys = {}, speed = 1.5, fps = 0, lastT = 0, locked = false, n = 0;
 let trajMode = true;  // 服务端默认轨迹引导(有 --traj 时), 按 T 切换
 let walkMode = false; // 步行模式(G): 本地显示用, 服务端为准
+let gstate = null;    // 服务端周期广播的游戏状态(位置/任务/小地图)
+let miniImg = null, miniEpoch = 0;
+const micv = document.getElementById('micv'), mictx = micv.getContext('2d');
+const missionEl = document.getElementById('mission');
+const bannerEl = document.getElementById('banner');
+
+function drawMini() {
+  mictx.clearRect(0, 0, micv.width, micv.height);
+  if (!gstate || !gstate.pos || !gstate.mmap) return;
+  const s = gstate.mmap;
+  const W = micv.width;
+  // 图片坐标: 图像素 = (world - x0)/res*scale; 画布以"图最近边"居中铺满
+  const toCv = (wu, wv) => {
+    if (!miniImg) return null;
+    const iu = (wu - s.x0) / s.res * s.scale;
+    const iv = (wv - s.y0) / s.res * s.scale;
+    const k = W / Math.max(miniImg.width, miniImg.height);
+    const ox = (W - miniImg.width * k) / 2, oy = (W - miniImg.height * k) / 2;
+    return [ox + iu * k, oy + iv * k];
+  };
+  if (miniImg) mictx.drawImage(miniImg, 0, 0, miniImg.width, miniImg.height,
+    (W - miniImg.width * (W / Math.max(miniImg.width, miniImg.height))) / 2,
+    (W - miniImg.height * (W / Math.max(miniImg.width, miniImg.height))) / 2,
+    miniImg.width * (W / Math.max(miniImg.width, miniImg.height)),
+    miniImg.height * (W / Math.max(miniImg.width, miniImg.height)));
+  // 任务点: 黄色脉冲圆
+  if (gstate.wp) {
+    const c = toCv(gstate.wp[0], gstate.wp[1]);
+    if (c) {
+      const r = 5 + 2 * Math.sin(performance.now() / 300);
+      mictx.beginPath(); mictx.arc(c[0], c[1], r + 3, 0, 7);
+      mictx.strokeStyle = 'rgba(255,213,74,.5)'; mictx.lineWidth = 2; mictx.stroke();
+      mictx.beginPath(); mictx.arc(c[0], c[1], r, 0, 7);
+      mictx.fillStyle = '#ffd54a'; mictx.fill();
+    }
+  }
+  // 玩家箭头
+  const c = toCv(gstate.pos[0], gstate.pos[1]);
+  if (c) {
+    mictx.save();
+    mictx.translate(c[0], c[1]);
+    mictx.rotate(gstate.yaw);
+    mictx.beginPath();
+    mictx.moveTo(8, 0); mictx.lineTo(-5, 5); mictx.lineTo(-5, -5); mictx.closePath();
+    mictx.fillStyle = '#4ade80'; mictx.fill();
+    mictx.restore();
+  }
+}
+
+function handleState(m) {
+  gstate = m;
+  if (m.mini && !miniImg) { miniImg = new Image(); miniImg.src = '/mini?e=' + (++miniEpoch); }
+  const inGame = m.mode === 'walk' || m.mode === 'drive';
+  document.getElementById('mini').style.display = inGame ? 'block' : 'none';
+  if (inGame && m.mission) {
+    missionEl.style.display = 'block';
+    missionEl.textContent = '任务 ' + m.mission.done + ' / ' + m.mission.total
+      + (m.wp && gstate.pos ? '  ·  ' + Math.round(Math.hypot(
+          (m.wp[0] - gstate.pos[0]), (m.wp[1] - gstate.pos[1]))) + 'm' : '');
+  } else missionEl.style.display = 'none';
+  bannerEl.style.opacity = m.flash ? 1 : 0;
+}
 
 function connect() {
   ws = new WebSocket((location.protocol==='https:'?'wss://':'ws://') + location.host + '/ws');
@@ -103,7 +180,10 @@ function connect() {
   ws.onopen = () => hud.textContent = '已连接';
   ws.onmessage = (e) => {
     if (typeof e.data === 'string') {
-      try { const m = JSON.parse(e.data); if (m.t==='maps') buildMaps(m); } catch(_){}
+      try { const m = JSON.parse(e.data);
+        if (m.t==='maps') buildMaps(m);
+        else if (m.t==='state') handleState(m);
+      } catch(_){}
       return;
     }
     const blob = new Blob([e.data], {type:'image/jpeg'});
@@ -116,8 +196,10 @@ function connect() {
     if (lastT) { const f = 1000/(now-lastT); fps = fps? fps*0.9+f*0.1 : f; }
     lastT = now;
     if (++n % 6 === 0) hud.textContent = 'FPS ' + fps.toFixed(1) + ' | 速度 ' + speed.toFixed(1) + ' m/s | 模式: '
-        + (walkMode ? '步行(WASD移动·空格跳·Shift跑)' : (trajMode ? '轨迹引导(W沿切线)' : '自由飞行'))
+        + (gstate && gstate.mode === 'drive' ? '驾驶(' + (gstate.kmh || 0).toFixed(0) + ' km/h · WASD·Shift氮气·空格手刹)'
+        : walkMode ? '步行(WASD移动·空格跳·Shift跑)' : (trajMode ? '轨迹引导(W沿切线)' : '自由飞行'))
         + (locked ? '' : '\n点击画面锁定鼠标');
+    if (gstate && (gstate.mode === 'walk' || gstate.mode === 'drive')) drawMini();
   };
   ws.onclose = () => { hud.textContent = '连接断开, 3s后重连'; setTimeout(connect, 3000); };
 }
@@ -157,6 +239,7 @@ let expanded = new Set(JSON.parse(localStorage.getItem('gsr_expanded') || '[]'))
 let lastMaps = null;
 function buildMaps(m) {
   lastMaps = m;
+  miniImg = null; gstate = null;  // 换图: 小地图/状态失效, 待新图烘焙后重载
   const bar = document.getElementById('mapbar');
   bar.innerHTML = '';
   const panel = document.createElement('div'); panel.className = 'mpanel';
@@ -230,6 +313,8 @@ addEventListener('keydown', (e) => {
   if (k==='t' && !keys.t) { keys.t=1; trajMode=!trajMode; walkMode=false; send({t:'mode'}); return; }
   if (k==='g' && !keys.g) { keys.g=1; walkMode=!walkMode; lightKey(k);
     send({t:'kd', k}); showLoading('正在构建碰撞体…'); return; }
+  if (k==='v' && !keys.v) { keys.v=1; lightKey(k); send({t:'kd', k});
+    if (!walkMode) showLoading('正在构建碰撞体…'); return; }
   if (k===' ') { e.preventDefault();
     if (!keys[' ']) { keys[' ']=1; send({t:'kd', k:' '}); } return; }
   if ('wasdqexyzcjl'.includes(k) && !keys[k]) { keys[k]=1; send({t:'kd', k}); lightKey(k); }
@@ -242,7 +327,7 @@ addEventListener('keyup', (e) => {
   if (keys[k]) { delete keys[k]; send({t:'ku', k}); lightKey(k); }
 });
 addEventListener('blur', () => { keys={};
-  'wasdqexyzcjlg '.split('').forEach(k=>send({t:'ku',k}));
+  'wasdqexyzcjlgv '.split('').forEach(k=>send({t:'ku',k}));
   Object.values(kbtn).forEach(b=>b.classList.remove('on')); });
 
 cv.addEventListener('click', () => cv.requestPointerLock());

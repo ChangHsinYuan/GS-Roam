@@ -52,6 +52,23 @@ WALK_GRAV = 12.0    # 重力(略重于真实, 手感更扎实)
 WALK_JUMP = 4.5     # 起跳速度(≈0.84m 跳高)
 WALK_RADIUS = 0.45  # 玩家半径(米), 预膨胀进障碍图
 
+# 载具驾驶(GTA): 复用步行网格(高度图/可行走/障碍), 街机车physics.
+DRIVE_MAX = 16.0    # 前进极速 m/s(≈58km/h)
+DRIVE_MAX_TURBO = 24.0
+DRIVE_REV = -5.0    # 倒车极速
+DRIVE_ACC = 7.0     # 油门加速度
+DRIVE_BRK = 16.0    # 刹车减速度
+DRIVE_DRAG = 0.45   # 松油门滑行阻力(1/s)
+DRIVE_HANDBRK = 28.0
+DRIVE_STEER = 0.5   # 最大前轮角(rad)
+DRIVE_WB = 2.7      # 轴距(自行车模型)
+DRIVE_EYE = 1.30    # 司机眼高
+CHASE_DIST = 7.5    # 追尾相机: 车后距离/高度/俯仰
+CHASE_H = 2.9
+MISSION_N = 6       # 任务链点数
+MISSION_R_WALK = 8.0
+MISSION_R_DRIVE = 13.0
+
 
 def _grid_shift(mask: np.ndarray, op: str):
     """3x3 形态学(不绕边): op='min' 腐蚀 / 'max' 膨胀."""
@@ -202,6 +219,13 @@ class RoamSession:
         self.traj = traj
         self.move_mode = "traj" if traj is not None else "free"
         self.walk_vz = 0.0  # 步行模式竖直速度(沿 up_world)
+        # 载具/任务状态(game 分支): drive=街机驾驶, missions=任务链.
+        self.drive_yaw = 0.0   # 车头朝向(在 g[u],g[v] 平面内的角度)
+        self.drive_v = 0.0     # 纵向速度 m/s
+        self.orbit = 0.0       # 追尾相机绕车偏航(鼠标扰动后自动回正)
+        self.orbit_pitch = 0.34
+        self.missions = None   # {"pu":[...], "pv":[...], "done":int}
+        self.mission_flash = 0.0
         self.traj_right_sign = 1.0
         self.traj_s = 0.0    # 弧长(米, 恒速推进)
         self.traj_lat = 0.0  # 横向偏移(米, 沿切线垂向)
@@ -341,6 +365,18 @@ class RoamSession:
                         self.move_mode = "walk"
                         self._walk_spawn(g)
                         print("[i] 移动模式 -> walk (GTA 步行: WASD+空格跳)", flush=True)
+            elif msg["k"] == "v":
+                if self.move_mode == "drive":
+                    self.move_mode = "traj" if self.traj is not None else "free"
+                    if self.move_mode == "traj":
+                        self.resync_traj()
+                    print("[i] 移动模式 -> %s (下车)" % self.move_mode, flush=True)
+                else:
+                    g = self._walk_grids()
+                    if g is not None:
+                        self.move_mode = "drive"
+                        self._drive_spawn(g)
+                        print("[i] 移动模式 -> drive (W油门 S刹车/倒车 A/D转向 空格手刹)", flush=True)
         elif t == "ku":
             self.keys.discard(msg["k"])
         elif t == "mouse":
@@ -396,6 +432,8 @@ class RoamSession:
             self._apply_traj_pose()
         elif self.move_mode == "walk":
             self._step_walk(dt)
+        elif self.move_mode == "drive":
+            self._step_drive(dt)
         else:
             # 自由模式: J/L 绕世界竖直轴旋转视角(与轨迹模式同一手感)
             yaw_rate = min(1.2 * self.boost, 3.0)
@@ -440,6 +478,9 @@ class RoamSession:
                                       100.0 * float(g["walkable"].mean()),
                                       100.0 * float(g["occ"].mean()),
                                       time.time() - t0), flush=True)
+                m["mini"] = self._bake_minimap(g, self.traj)
+                self._gen_missions(g)
+                print("[i] 小地图+任务链(%d点)就绪" % MISSION_N, flush=True)
         return m["walk"]
 
     @staticmethod
@@ -538,6 +579,227 @@ class RoamSession:
         if ez <= ground:
             ez, self.walk_vz = ground, 0.0
         self.cam.pos = pu * u + pv * v + ez * w
+        self._check_mission(g, pu, pv, MISSION_R_WALK)
+
+    # ------------------------------------------------------------------
+    # 载具驾驶(GTA): 街机车 physics, 复用步行网格.
+    # ------------------------------------------------------------------
+    def _drive_spawn(self, g):
+        """把车放到最近可行走格, 车头沿当前视线水平方向."""
+        u, v = g["u"], g["v"]
+        pu, pv = float(self.cam.pos @ u), float(self.cam.pos @ v)
+        ix, iy = self._walk_cell(g, pu, pv)
+        if not (0 <= ix < g["nx"] and 0 <= iy < g["ny"]
+                and g["walkable"][iy, ix] and not g["occ"][iy, ix]):
+            cx = (pu - g["x0"]) / WALK_RES
+            cy = (pv - g["y0"]) / WALK_RES
+            idx = np.flatnonzero(g["walkable"] & ~g["occ"])
+            if idx.size > 500_000:
+                idx = idx[np.random.default_rng(0).choice(
+                    idx.size, 500_000, replace=False)]
+            cy2, cx2 = np.unravel_index(idx, g["walkable"].shape)
+            j = int(np.argmin((cx2 - cx) ** 2 + (cy2 - cy) ** 2))
+            iy, ix = int(cy2[j]), int(cx2[j])
+        pu = g["x0"] + (ix + 0.5) * WALK_RES
+        pv = g["y0"] + (iy + 0.5) * WALK_RES
+        f = self.cam.forward()
+        fu, fv = float(f @ u), float(f @ v)
+        nf = math.hypot(fu, fv)
+        self.drive_yaw = math.atan2(fv / max(nf, 1e-9), fu / max(nf, 1e-9))
+        self.drive_v = 0.0
+        self.orbit = 0.0
+        self._place_car(g, pu, pv)
+        self._snap_chase(g, pu, pv)
+
+    def _place_car(self, g, pu, pv):
+        """车贴地(眼位=地面高程+司机眼高), 仅更新 pos 的世界坐标."""
+        u, v, w = g["u"], g["v"], g["w"]
+        ez = self._walk_ground(g, pu, pv) + DRIVE_EYE
+        self.cam.pos = pu * u + pv * v + ez * w
+
+    def _snap_chase(self, g, pu, pv):
+        """追尾相机: 车后上方, 视线看向车前方向."""
+        u, v, w = g["u"], g["v"], g["w"]
+        yaw = self.drive_yaw + math.pi + self.orbit
+        cpitch = max(0.08, self.orbit_pitch)
+        bu, bv = math.cos(yaw), math.sin(yaw)
+        cu, cv = math.cos(self.drive_yaw), math.sin(self.drive_yaw)
+        cam_pu = pu + bu * CHASE_DIST * math.cos(cpitch)
+        cam_pv = pv + bv * CHASE_DIST * math.cos(cpitch)
+        ez_car = self._walk_ground(g, pu, pv)
+        ez_cam = max(ez_car + CHASE_H,
+                     self._walk_ground(g, cam_pu, cam_pv) + 1.0)
+        self.cam.pos = (cam_pu * u + cam_pv * v
+                        + ez_cam * w)
+        tx = pu + (cu * 6.0) * u + (cv * 6.0) * v + (ez_car + 0.6) * w
+        f = tx - self.cam.pos
+        nf = float(np.linalg.norm(f))
+        f = f / nf if nf > 1e-9 else np.array([cu, cv, 0.0])
+        r = np.cross(f, w)
+        nr = float(np.linalg.norm(r))
+        r = r / nr if nr > 1e-9 else np.cross(f, u)
+        d = np.cross(f, r)
+        self.cam.basis = np.column_stack([r, d, f])
+
+    def _step_drive(self, dt: float):
+        g = self._walk_grids()
+        if g is None:
+            self.move_mode = "traj" if self.traj is not None else "free"
+            return
+        dt = min(dt, 0.1)
+        u, v, w = g["u"], g["v"], g["w"]
+        # --- 鼠标扰动视角, 无输入时自动回正到车尾 ---
+        self.orbit += self.mouse[0]
+        self.orbit_pitch = float(np.clip(
+            self.orbit_pitch - self.mouse[1], 0.08, 1.2))
+        self.mouse = [0.0, 0.0]
+        if abs(self.orbit) > 1e-4:
+            self.orbit *= math.exp(-2.2 * dt)
+        # --- 纵向: 油门/刹车/倒车/手刹 ---
+        vmax = DRIVE_MAX_TURBO if self.boost > 1.0 else DRIVE_MAX
+        if " " in self.keys:
+            self.drive_v -= math.copysign(
+                DRIVE_HANDBRK * dt, self.drive_v) if abs(self.drive_v) > 0.2 else self.drive_v
+        elif "w" in self.keys:
+            self.drive_v += (DRIVE_ACC if self.drive_v >= 0 else DRIVE_ACC * 2.2) * dt
+        elif "s" in self.keys:
+            if self.drive_v > 0.3:
+                self.drive_v -= DRIVE_BRK * dt
+            else:
+                self.drive_v -= DRIVE_ACC * 0.55 * dt
+        else:
+            self.drive_v -= self.drive_v * DRIVE_DRAG * dt
+            if abs(self.drive_v) < 0.12:
+                self.drive_v = 0.0
+        self.drive_v = float(np.clip(self.drive_v, DRIVE_REV, vmax))
+        # --- 转向: 自行车模型, 速度相关, 高速限角 ---
+        steer = 0.0
+        if "a" in self.keys:
+            steer += 1.0
+        if "d" in self.keys:
+            steer -= 1.0
+        yaw_rate = (self.drive_v / DRIVE_WB) * math.tan(steer * DRIVE_STEER)
+        yaw_rate = float(np.clip(yaw_rate, -1.7, 1.7))
+        self.drive_yaw += yaw_rate * dt
+        # --- 平移 + 碰撞(3 采样点: 中心+左右翼, 车宽≈1.5m) ---
+        cu, cv = math.cos(self.drive_yaw), math.sin(self.drive_yaw)
+        pu, pv = float(self.cam.pos @ u), float(self.cam.pos @ v)
+        nu, nv = pu + cu * self.drive_v * dt, pv + cv * self.drive_v * dt
+        lat_u, lat_v = -cv, cu
+        probes = [(0.0, 0.0), (0.75, 0.0), (-0.75, 0.0)]
+
+        def hit(du, dv):
+            return not self._walk_passable(g, nu + du, nv + dv)
+        if not any(hit(lu * lat_u, lv * lat_v) for lu, lv in probes):
+            pu, pv = nu, nv
+        elif not self._walk_passable(g, nu, nv):
+            pu, pv = nu, nv  # 中心可过: 刮擦通过
+        else:
+            self.drive_v *= -0.18  # 迎面撞墙: 微反弹停车
+        self._place_car(g, pu, pv)
+        self._snap_chase(g, pu, pv)
+        self._check_mission(g, pu, pv, MISSION_R_DRIVE)
+
+    # ------------------------------------------------------------------
+    # 任务链 + 小地图 + 游戏状态广播
+    # ------------------------------------------------------------------
+    def _gen_missions(self, g):
+        """可行走格里最远点采样 MISSION_N 个任务点(近轨迹优先)."""
+        idx = np.flatnonzero(g["walkable"] & ~g["occ"])
+        if idx.size < 100:
+            self.missions = None
+            return
+        if idx.size > 200_000:
+            idx = idx[np.random.default_rng(1).choice(
+                idx.size, 200_000, replace=False)]
+        cy, cx = np.unravel_index(idx, g["walkable"].shape)
+        pu = g["x0"] + (cx + 0.5) * WALK_RES
+        pv = g["y0"] + (cy + 0.5) * WALK_RES
+        # 起始点取轨迹最近格(有轨迹时), 否则随机
+        if self.traj is not None and len(self.traj):
+            tpu = self.traj @ g["u"]
+            tpv = self.traj @ g["v"]
+            d2m = ((pu[:, None] - tpu[None, ::40]) ** 2
+                   + (pv[:, None] - tpv[None, ::40]) ** 2)
+            r, _ = np.unravel_index(int(np.argmin(d2m)), d2m.shape)
+            j = int(r)
+        else:
+            j = int(np.random.default_rng(2).integers(idx.size))
+        sel = [j]
+        d2 = (pu - pu[j]) ** 2 + (pv - pv[j]) ** 2
+        min_sep = 60.0 ** 2
+        while len(sel) < MISSION_N:
+            far = int(np.argmax(d2))
+            if d2[far] < min_sep:
+                break
+            sel.append(far)
+            d2 = np.minimum(d2, (pu - pu[far]) ** 2 + (pv - pv[far]) ** 2)
+        self.missions = {"pu": [float(pu[k]) for k in sel],
+                         "pv": [float(pv[k]) for k in sel],
+                         "done": 0}
+
+    def _check_mission(self, g, pu, pv, radius):
+        m = self.missions
+        if m is None or m["done"] >= len(m["pu"]):
+            return
+        du = pu - m["pu"][m["done"]]
+        dv = pv - m["pv"][m["done"]]
+        if du * du + dv * dv < radius * radius:
+            m["done"] += 1
+            self.mission_flash = time.time()
+            if m["done"] >= len(m["pu"]):
+                print("[i] 任务链完成! 生成新任务链", flush=True)
+                self._gen_missions(g)
+            else:
+                print("[i] 任务点 %d/%d 完成" % (m["done"], len(m["pu"])),
+                      flush=True)
+
+    def _bake_minimap(self, g, traj):
+        """GTA 风格俯视小地图 PNG: 路=浅灰 楼/车=深灰 轨迹=黄线."""
+        img = np.zeros((g["ny"], g["nx"], 3), np.uint8)
+        img[g["walkable"]] = (168, 170, 172)
+        img[g["occ"]] = (66, 64, 62)
+        scale = min(1.0, 640.0 / max(g["nx"], g["ny"]))
+        if scale < 1.0:
+            img = cv2.resize(img, (int(g["nx"] * scale), int(g["ny"] * scale)),
+                             interpolation=cv2.INTER_AREA)
+        if traj is not None and len(traj):
+            tu = ((traj @ g["u"]) - g["x0"]) / WALK_RES * scale
+            tv = ((traj @ g["v"]) - g["y0"]) / WALK_RES * scale
+            pts = np.stack([tu, tv], 1).astype(np.int32)
+            ok = ((pts[:, 0] >= 0) & (pts[:, 0] < img.shape[1])
+                  & (pts[:, 1] >= 0) & (pts[:, 1] < img.shape[0]))
+            seg = np.concatenate([pts[:-1], pts[1:]], 1).reshape(-1, 2, 2)
+            good = ok[:-1] & ok[1:]
+            if good.any():
+                cv2.polylines(img, seg[good], False, (40, 216, 255), 2,
+                              cv2.LINE_AA)
+        ok, buf = cv2.imencode(".png", img)
+        return buf.tobytes() if ok else None
+
+    def game_state(self):
+        """周期广播的游戏状态(客户端画小地图/HUD)."""
+        st = {"t": "state", "mode": self.move_mode}
+        if self.move_mode == "drive":
+            st["kmh"] = abs(self.drive_v) * 3.6
+        m = self.maps[self.active]
+        g = m.get("walk")
+        if self.move_mode in ("walk", "drive") and g is not None:
+            pu, pv = float(self.cam.pos @ g["u"]), float(self.cam.pos @ g["v"])
+            f = self.cam.forward()
+            st["pos"] = [pu, pv]
+            st["yaw"] = math.atan2(float(f @ g["v"]), float(f @ g["u"]))
+            st["mmap"] = {"x0": g["x0"], "y0": g["y0"], "res": WALK_RES,
+                          "scale": min(1.0, 640.0 / max(g["nx"], g["ny"]))}
+            if self.missions is not None:
+                st["mission"] = {"done": self.missions["done"],
+                                 "total": len(self.missions["pu"])}
+                if self.missions["done"] < len(self.missions["pu"]):
+                    st["wp"] = [self.missions["pu"][self.missions["done"]],
+                                self.missions["pv"][self.missions["done"]]]
+            st["flash"] = time.time() - self.mission_flash < 2.0
+            st["mini"] = 1 if m.get("mini") else 0
+        return st
 
     def _draw_traj(self, img):
         """把相机轨迹投影到画面(绿色折线+最近点标记), 提供移动指引.
@@ -616,6 +878,13 @@ async def render_loop(sess: RoamSession):
             print("[i] cam pos %s spd %.2f keys=%s mode=%s"
                   % (np.round(sess.cam.pos, 2), sess.speed,
                      sorted(sess.keys), sess.move_mode), flush=True)
+        if n % 6 == 0:
+            state = json.dumps(sess.game_state())
+            for ws in list(CLIENTS):
+                try:
+                    await asyncio.wait_for(ws.send(state), timeout=0.05)
+                except Exception:
+                    pass
         if jpeg:
             dead = []
             for ws in list(CLIENTS):
@@ -668,6 +937,17 @@ async def http_handler(conn, req):
         return websockets.http11.Response(
             200, "OK", Headers([("Content-Type", "text/html; charset=utf-8"),
                                 ("Content-Length", str(len(body)))]), body)
+    if not is_ws and req.path == "/mini":
+        from websockets.datastructures import Headers
+        if SESS is not None and SESS.maps:
+            png = SESS.maps[SESS.active].get("mini")
+            if png:
+                return websockets.http11.Response(
+                    200, "OK", Headers([("Content-Type", "image/png"),
+                                        ("Content-Length", str(len(png)))]),
+                    png)
+        return websockets.http11.Response(
+            404, "Not Found", Headers([("Content-Length", "0")]), b"")
     return None
 
 
