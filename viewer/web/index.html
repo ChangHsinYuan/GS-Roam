@@ -123,9 +123,9 @@ function drawMini() {
   if (!gstate || !gstate.pos || !gstate.mmap) return;
   const s = gstate.mmap;
   const W = micv.width;
+  if (!miniImg || !miniImg.complete || !miniImg.naturalWidth) return;
   // 图片坐标: 图像素 = (world - x0)/res*scale; 画布以"图最近边"居中铺满
   const toCv = (wu, wv) => {
-    if (!miniImg) return null;
     const iu = (wu - s.x0) / s.res * s.scale;
     const iv = (wv - s.y0) / s.res * s.scale;
     const k = W / Math.max(miniImg.width, miniImg.height);
@@ -164,12 +164,17 @@ function drawMini() {
 function handleState(m) {
   gstate = m;
   if (bakeWaiting && m.ready) { bakeWaiting = false; hideLoading(); }
-  if (m.mini && !miniImg) { miniImg = new Image(); miniImg.src = '/mini?e=' + (++miniEpoch); }
+  if (m.mini && !miniImg) {
+    miniImg = new Image();
+    miniImg.onerror = () => { miniImg = null; };  // 加载失败下个state重试
+    miniImg.src = '/mini?e=' + (++miniEpoch);
+  }
   const inGame = m.mode === 'walk' || m.mode === 'drive';
   document.getElementById('mini').style.display = inGame ? 'block' : 'none';
   if (inGame && m.mission) {
     missionEl.style.display = 'block';
     missionEl.textContent = '任务 ' + m.mission.done + ' / ' + m.mission.total
+      + '  ·  开往画面中的黄色光柱'
       + (m.wp && gstate.pos ? '  ·  ' + Math.round(Math.hypot(
           (m.wp[0] - gstate.pos[0]), (m.wp[1] - gstate.pos[1]))) + 'm' : '');
   } else missionEl.style.display = 'none';

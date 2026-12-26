@@ -266,6 +266,20 @@ class RoamSession:
                      self.traj_s), flush=True)
 
     def reset(self):
+        g = self._walk_grids()
+        if self.move_mode in ("walk", "drive") and g is not None:
+            # 游戏模式: 相机归位到出生锚点再重刷(回出生点, 速度/视角清零)
+            self.cam = CameraState()
+            self.cam.set_from_c2w(self.initial_c2w)
+            self.drive_v = 0.0
+            self.orbit = 0.0
+            self.orbit_pitch = 0.0
+            if self.move_mode == "drive":
+                self._drive_spawn(g)
+            else:
+                self._walk_spawn(g)
+            print("[i] R 重置: 回到出生点", flush=True)
+            return
         self.cam = CameraState()
         self.cam.set_from_c2w(self.initial_c2w)
         self.look_yaw = 0.0
@@ -515,11 +529,13 @@ class RoamSession:
                 g = build_walk_grids(xyz, d["cls"], d["labeled"],
                                      self.cam.up_world)
                 if g is not None:
-                    mini = self._bake_minimap(g, m.get("pts"))
+                    mini, morg, msc = self._bake_minimap(g, m.get("pts"))
                     # missions 仅当该图仍为当前活跃图时才接管会话状态
                     if self.active == i:
                         self._gen_missions(g)
                     m["mini"] = mini
+                    m["mini_org"] = morg
+                    m["mini_scale"] = msc
                     m["walk"] = g
                     print("[i] %s 步行网格 %dx%d(%.2fm): 可行走 %.1f%%, "
                           "障碍 %.1f%%, 用时 %.1fs"
@@ -824,17 +840,34 @@ class RoamSession:
                       flush=True)
 
     def _bake_minimap(self, g, traj):
-        """GTA 风格俯视小地图 PNG: 路=浅灰 楼/车=深灰 轨迹=黄线."""
-        img = np.zeros((g["ny"], g["nx"], 3), np.uint8)
-        img[g["walkable"]] = (168, 170, 172)
-        img[g["occ"]] = (66, 64, 62)
-        scale = min(1.0, 640.0 / max(g["nx"], g["ny"]))
+        """GTA 风格俯视小地图: 路=亮灰 障碍=深灰 轨迹=黄线.
+
+        裁剪到路网外接框(+40m 边距): 高速/田野大图不再满屏黑;
+        返回 (png, 裁剪原点世界坐标, 相对网格的最终缩放)."""
+        m = g["walkable"] | g["occ"]
+        ys, xs = np.flatnonzero(m.any(axis=1)), np.flatnonzero(m.any(axis=0))
+        if ys.size == 0:
+            return None, None, 1.0
+        pad = int(40.0 / WALK_RES)
+        y_lo, y_hi = max(0, int(ys[0]) - pad), min(g["ny"], int(ys[-1]) + 1 + pad)
+        x_lo, x_hi = max(0, int(xs[0]) - pad), min(g["nx"], int(xs[-1]) + 1 + pad)
+        img = np.full((y_hi - y_lo, x_hi - x_lo, 3), (30, 32, 38), np.uint8)
+        img[g["walkable"][y_lo:y_hi, x_lo:x_hi]] = (198, 200, 204)
+        img[g["occ"][y_lo:y_hi, x_lo:x_hi]] = (68, 66, 64)
+        scale = min(1.0, 640.0 / max(y_hi - y_lo, x_hi - x_lo))
         if scale < 1.0:
-            img = cv2.resize(img, (int(g["nx"] * scale), int(g["ny"] * scale)),
+            img = cv2.resize(img, (max(1, int((x_hi - x_lo) * scale)),
+                                   max(1, int((y_hi - y_lo) * scale))),
                              interpolation=cv2.INTER_AREA)
+        # 降采样会把 0.35m 路格缩没: 沿路缘补一圈暗灰肩带保持可见
+        road = (img.max(axis=2) > 140).astype(np.uint8)
+        ring = cv2.dilate(road, np.ones((3, 3), np.uint8)) - road
+        img[ring > 0] = (110, 112, 118)
         if traj is not None and len(traj):
-            tu = ((traj @ g["u"]) - g["x0"]) / WALK_RES * scale
-            tv = ((traj @ g["v"]) - g["y0"]) / WALK_RES * scale
+            tu = ((traj @ g["u"]) - (g["x0"] + x_lo * WALK_RES)) \
+                / WALK_RES * scale
+            tv = ((traj @ g["v"]) - (g["y0"] + y_lo * WALK_RES)) \
+                / WALK_RES * scale
             pts = np.stack([tu, tv], 1).astype(np.int32)
             ok = ((pts[:, 0] >= 0) & (pts[:, 0] < img.shape[1])
                   & (pts[:, 1] >= 0) & (pts[:, 1] < img.shape[0]))
@@ -844,7 +877,9 @@ class RoamSession:
                 cv2.polylines(img, seg[good], False, (40, 216, 255), 2,
                               cv2.LINE_AA)
         ok, buf = cv2.imencode(".png", img)
-        return buf.tobytes() if ok else None
+        png = buf.tobytes() if ok else None
+        org = (g["x0"] + x_lo * WALK_RES, g["y0"] + y_lo * WALK_RES)
+        return png, org, scale
 
     def game_state(self):
         """周期广播的游戏状态(客户端画小地图/HUD)."""
@@ -864,8 +899,12 @@ class RoamSession:
                 f = self.cam.forward()
                 st["yaw"] = math.atan2(float(f @ g["v"]), float(f @ g["u"]))
             st["pos"] = [pu, pv]
-            st["mmap"] = {"x0": g["x0"], "y0": g["y0"], "res": WALK_RES,
-                          "scale": min(1.0, 640.0 / max(g["nx"], g["ny"]))}
+            if m.get("mini_org") is not None:
+                st["mmap"] = {"x0": m["mini_org"][0], "y0": m["mini_org"][1],
+                              "res": WALK_RES, "scale": m["mini_scale"]}
+            else:
+                st["mmap"] = {"x0": g["x0"], "y0": g["y0"], "res": WALK_RES,
+                              "scale": min(1.0, 640.0 / max(g["nx"], g["ny"]))}
             if self.missions is not None:
                 st["mission"] = {"done": self.missions["done"],
                                  "total": len(self.missions["pu"])}
@@ -914,6 +953,39 @@ class RoamSession:
             cv2.circle(vis, tuple(pts[i]), 7, (0, 230, 0), 2)
         return vis
 
+    def _draw_mission(self, img):
+        """任务信标: 当前目标点投到画面画黄色光柱+脉冲圆(所见即所往)."""
+        m = self.maps[self.active]
+        g = m.get("walk")
+        if (self.move_mode not in ("walk", "drive") or g is None
+                or self.missions is None
+                or self.missions["done"] >= len(self.missions["pu"])):
+            return img
+        k = self.missions["done"]
+        pu, pv = float(self.missions["pu"][k]), float(self.missions["pv"][k])
+        ez = self._walk_ground(g, pu, pv)
+        pts_w = np.stack([
+            pu * g["u"] + pv * g["v"] + (ez + 0.4) * g["w"],
+            pu * g["u"] + pv * g["v"] + (ez + 7.0) * g["w"]])
+        w2c = np.linalg.inv(self.cam.c2w())
+        pc = (np.hstack([pts_w, np.ones((2, 1))]) @ w2c.T)[:, :3]
+        z = pc[:, 2]
+        if not (z > 0.5).all():
+            return img
+        uv = np.stack([self.intr.fx * pc[:, 0] / z + self.intr.cx,
+                       self.intr.fy * pc[:, 1] / z + self.intr.cy], 1)
+        H, W = img.shape[:2]
+        if not ((uv[:, 0] > -60) & (uv[:, 0] < W + 60)
+                & (uv[:, 1] > -60) & (uv[:, 1] < H + 60)).all():
+            return img
+        vis = img.astype(np.uint8).copy()
+        p0, p1 = tuple(uv[0].astype(int)), tuple(uv[1].astype(int))
+        cv2.line(vis, p0, p1, (40, 216, 255), 3, cv2.LINE_AA)
+        pul = 9 + int(4 * math.sin(time.time() * 5.0))
+        cv2.circle(vis, p0, pul + 6, (40, 216, 255), 2, cv2.LINE_AA)
+        cv2.circle(vis, p0, pul - 3, (40, 216, 255), -1, cv2.LINE_AA)
+        return vis
+
     def frame_jpeg(self) -> bytes:
         bg = (0.05, 0.05, 0.08)
         if getattr(self, "sky_bg", None) is not None and self.traj is not None:
@@ -921,6 +993,7 @@ class RoamSession:
             bg = tuple(float(c) for c in self.sky_bg[i])
         img = self.rend.render(self.scene, self.cam.c2w(), self.intr, bg=bg)
         img = self._draw_traj(img)
+        img = self._draw_mission(img)
         ok, buf = cv2.imencode(".jpg", img[:, :, ::-1],
                                [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
         return buf.tobytes() if ok else b""
