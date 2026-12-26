@@ -10,6 +10,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -186,6 +187,16 @@ def build_walk_grids(xyz, cls, labeled, up_world):
                 x0=x0, y0=y0, nx=nx, ny=ny, u=u, v=v, w=w)
 
 
+def _render_ply_path(ply, orig: bool) -> str:
+    """原色模式: 场景从基础 ply 加载(去语义染色), seg 副本仅作物理来源.
+
+    seg3/seg2 副本与基础 ply 点数、点序完全一致, 语义 npz 对齐不受影响."""
+    if not orig:
+        return str(ply)
+    base = re.sub(r"_?seg\d*\.ply$", ".ply", str(ply))
+    return base if os.path.isfile(base) else str(ply)
+
+
 class RoamSession:
     """单会话: 相机状态 + 按键表 + 渲染循环."""
 
@@ -194,6 +205,7 @@ class RoamSession:
         self.scene, self.rend, self.intr = scene, rend, intr
         self.W, self.H, self.fps, self.quality = W, H, fps, quality
         self.dev = dev
+        self.orig_colors = False
         # 多地图表: [{name,ply,scene,pts,start,up_world}], scene 懒加载缓存
         self.maps = maps or []
         self.active = 0
@@ -271,8 +283,10 @@ class RoamSession:
             return
         m = self.maps[i]
         if m["scene"] is None:
-            print("[i] 加载地图 %s ..." % m["ply"], flush=True)
-            m["scene"] = gs_scene.load_2dgs_ply(m["ply"], device=self.dev,
+            rp = _render_ply_path(m["ply"], self.orig_colors)
+            print("[i] 加载地图 %s%s ..." % (rp, " (原色)" if rp != str(m["ply"]) else ""),
+                  flush=True)
+            m["scene"] = gs_scene.load_2dgs_ply(rp, device=self.dev,
                                                 verbose=True)
         self.scene = m["scene"]
         self.active = i
@@ -1033,6 +1047,8 @@ async def main():
     ap.add_argument("--quality", type=int, default=85)
     ap.add_argument("--max-gaussians", type=int, default=None,
                     help="超过该高斯数时随机下采样(大场景提速)")
+    ap.add_argument("--orig-colors", action="store_true",
+                    help="渲染用基础ply原色(去语义染色), 语义仅用于物理")
     ap.add_argument("--fx", type=float, default=None,
                     help="相机焦距(默认718.856, KITTI raw cam2)")
     ap.add_argument("--fy", type=float, default=None)
@@ -1085,8 +1101,9 @@ async def main():
         maps.append(m)
     m0 = maps[0]
     print("[i] 加载场景 %s -> %s" % (m0["ply"], dev), flush=True)
-    m0["scene"] = gs_scene.load_2dgs_ply(m0["ply"], device=dev, verbose=True,
-                                         max_points=args.max_gaussians)
+    m0["scene"] = gs_scene.load_2dgs_ply(
+        _render_ply_path(m0["ply"], args.orig_colors), device=dev,
+        verbose=True, max_points=args.max_gaussians)
     rend = renderer.GaussianRenderer(device=dev)
     # 内参对齐训练分布(KITTI cam2): 垂直视场29°, 避免看到从未训练过的
     # 天空/车头区域(那是漫游伪影的主要来源).
@@ -1134,6 +1151,7 @@ async def main():
         else:
             sky_bg = None
     SESS.sky_bg = sky_bg
+    SESS.orig_colors = args.orig_colors
     SESS._ensure_walk_built(0)  # 开机后台预热首图碰撞网格
 
     async with serve(handler, args.host, args.port, process_request=http_handler,
