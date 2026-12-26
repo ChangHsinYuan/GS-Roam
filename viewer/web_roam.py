@@ -738,10 +738,19 @@ class RoamSession:
             return not self._walk_passable(g, nu + du, nv + dv)
         if not any(hit(lu * lat_u, lv * lat_v) for lu, lv in probes):
             pu, pv = nu, nv
-        elif not self._walk_passable(g, nu, nv):
-            pu, pv = nu, nv  # 中心可过: 刮擦通过
+        elif self._walk_passable(g, nu, nv):
+            pu, pv = nu, nv  # 中心可过(仅翼子板刮擦): 通过
         else:
             self.drive_v *= -0.18  # 迎面撞墙: 微反弹停车
+        # 硬边界+数值兜底: 出格=空气墙, NaN 即重刷
+        pu = float(np.clip(pu, g["x0"] + 1.0,
+                           g["x0"] + (g["nx"] - 1) * WALK_RES - 1.0))
+        pv = float(np.clip(pv, g["y0"] + 1.0,
+                           g["y0"] + (g["ny"] - 1) * WALK_RES - 1.0))
+        if not (math.isfinite(pu) and math.isfinite(pv)
+                and math.isfinite(self.drive_yaw)):
+            self._drive_spawn(g)
+            return
         self._place_car(g, pu, pv)
         self._snap_chase(g, pu, pv)
         self._check_mission(g, pu, pv, MISSION_R_DRIVE)
@@ -918,7 +927,11 @@ async def render_loop(sess: RoamSession):
             continue
         t0 = time.perf_counter()
         sess.step(interval)
-        jpeg = sess.frame_jpeg()
+        try:
+            jpeg = sess.frame_jpeg()
+        except Exception as exc:
+            print("[!] 帧渲染异常(已跳过) %r" % exc, flush=True)
+            jpeg = b""
         n += 1
         if n % 120 == 0 and torch.cuda.is_available():
             torch.cuda.empty_cache()  # 释放光栅器bucket缓存, 防止显存无界增长
