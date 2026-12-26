@@ -124,36 +124,46 @@ function drawMini() {
   const s = gstate.mmap;
   const W = micv.width;
   if (!miniImg || !miniImg.complete || !miniImg.naturalWidth) return;
-  // 图片坐标: 图像素 = (world - x0)/res*scale; 画布以"图最近边"居中铺满
+  const pxm = s.scale / s.res;              // 图内每米像素
+  const iu = (gstate.pos[0] - s.x0) * pxm;
+  const ivr = (gstate.pos[1] - s.y0) * pxm;
+  const iv = s.flip ? (miniImg.height - ivr) : ivr;
+  // 玩家居中的本地窗口(≈240m), 窗口贴图边时平移
+  const side = Math.max(48, Math.min(miniImg.width, miniImg.height, 240 * pxm));
+  const sx = Math.max(0, Math.min(miniImg.width - side, iu - side / 2));
+  const sy = Math.max(0, Math.min(miniImg.height - side, iv - side / 2));
+  const k = W / side;
   const toCv = (wu, wv) => {
-    const iu = (wu - s.x0) / s.res * s.scale;
-    const iv = (wv - s.y0) / s.res * s.scale;
-    const k = W / Math.max(miniImg.width, miniImg.height);
-    const ox = (W - miniImg.width * k) / 2, oy = (W - miniImg.height * k) / 2;
-    return [ox + iu * k, oy + iv * k];
+    const cu = (wu - s.x0) * pxm;
+    const cvr = (wv - s.y0) * pxm;
+    const cv = s.flip ? (miniImg.height - cvr) : cvr;
+    return [(cu - sx) * k, (cv - sy) * k];
   };
-  if (miniImg) mictx.drawImage(miniImg, 0, 0, miniImg.width, miniImg.height,
-    (W - miniImg.width * (W / Math.max(miniImg.width, miniImg.height))) / 2,
-    (W - miniImg.height * (W / Math.max(miniImg.width, miniImg.height))) / 2,
-    miniImg.width * (W / Math.max(miniImg.width, miniImg.height)),
-    miniImg.height * (W / Math.max(miniImg.width, miniImg.height)));
-  // 任务点: 黄色脉冲圆
+  mictx.imageSmoothingEnabled = true;
+  mictx.drawImage(miniImg, sx, sy, side, side, 0, 0, W, W);
+  // 任务点: 黄色脉冲圆(出窗则钉在边缘提示方向)
   if (gstate.wp) {
-    const c = toCv(gstate.wp[0], gstate.wp[1]);
-    if (c) {
-      const r = 5 + 2 * Math.sin(performance.now() / 300);
-      mictx.beginPath(); mictx.arc(c[0], c[1], r + 3, 0, 7);
-      mictx.strokeStyle = 'rgba(255,213,74,.5)'; mictx.lineWidth = 2; mictx.stroke();
-      mictx.beginPath(); mictx.arc(c[0], c[1], r, 0, 7);
-      mictx.fillStyle = '#ffd54a'; mictx.fill();
+    let c = toCv(gstate.wp[0], gstate.wp[1]);
+    const mrg = 12;
+    const out = c[0] < mrg || c[0] > W - mrg || c[1] < mrg || c[1] > W - mrg;
+    c = [Math.max(mrg, Math.min(W - mrg, c[0])),
+         Math.max(mrg, Math.min(W - mrg, c[1]))];
+    const r = 5 + 2 * Math.sin(performance.now() / 300);
+    mictx.beginPath(); mictx.arc(c[0], c[1], r + 3, 0, 7);
+    mictx.strokeStyle = 'rgba(255,213,74,.5)'; mictx.lineWidth = 2; mictx.stroke();
+    mictx.beginPath(); mictx.arc(c[0], c[1], r, 0, 7);
+    mictx.fillStyle = '#ffd54a'; mictx.fill();
+    if (out) {
+      mictx.beginPath(); mictx.arc(c[0], c[1], r + 7, 0, 7);
+      mictx.strokeStyle = '#ffd54a'; mictx.lineWidth = 1; mictx.stroke();
     }
   }
-  // 玩家箭头
+  // 玩家箭头(翻转图上转向与实际一致, 需取负角)
   const c = toCv(gstate.pos[0], gstate.pos[1]);
   if (c) {
     mictx.save();
     mictx.translate(c[0], c[1]);
-    mictx.rotate(gstate.yaw);
+    mictx.rotate(s.flip ? -gstate.yaw : gstate.yaw);
     mictx.beginPath();
     mictx.moveTo(8, 0); mictx.lineTo(-5, 5); mictx.lineTo(-5, -5); mictx.closePath();
     mictx.fillStyle = '#4ade80'; mictx.fill();

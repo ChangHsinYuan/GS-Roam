@@ -810,6 +810,16 @@ class RoamSession:
             j = int(r)
         else:
             j = int(np.random.default_rng(2).integers(idx.size))
+        # 连通域过滤: 任务点必须与出生锚点同一连通片, 否则直线飞不过空气墙
+        try:
+            from scipy.ndimage import label as _cc
+            lab, _ = _cc(g["walkable"] & ~g["occ"])
+            keep = lab[cy, cx] == lab[cy[j], cx[j]]
+            if keep.sum() >= MISSION_N * 100:
+                pu, pv = pu[keep], pv[keep]
+                j = int(keep[:j].sum())
+        except ImportError:
+            print("[!] 无 scipy, 任务点不做连通性过滤", flush=True)
         sel = [j]
         d2 = (pu - pu[j]) ** 2 + (pv - pv[j]) ** 2
         min_sep = 60.0 ** 2
@@ -854,7 +864,7 @@ class RoamSession:
         img = np.full((y_hi - y_lo, x_hi - x_lo, 3), (30, 32, 38), np.uint8)
         img[g["walkable"][y_lo:y_hi, x_lo:x_hi]] = (198, 200, 204)
         img[g["occ"][y_lo:y_hi, x_lo:x_hi]] = (68, 66, 64)
-        scale = min(1.0, 640.0 / max(y_hi - y_lo, x_hi - x_lo))
+        scale = min(1.0, 1024.0 / max(y_hi - y_lo, x_hi - x_lo))
         if scale < 1.0:
             img = cv2.resize(img, (max(1, int((x_hi - x_lo) * scale)),
                                    max(1, int((y_hi - y_lo) * scale))),
@@ -876,6 +886,8 @@ class RoamSession:
             if good.any():
                 cv2.polylines(img, seg[good], False, (40, 216, 255), 2,
                               cv2.LINE_AA)
+        # 垂直翻转: 行号改为 v 向上, 成为正视俯视图(否则箭头转向与实际相反)
+        img = cv2.flip(img, 0)
         ok, buf = cv2.imencode(".png", img)
         png = buf.tobytes() if ok else None
         org = (g["x0"] + x_lo * WALK_RES, g["y0"] + y_lo * WALK_RES)
@@ -901,10 +913,12 @@ class RoamSession:
             st["pos"] = [pu, pv]
             if m.get("mini_org") is not None:
                 st["mmap"] = {"x0": m["mini_org"][0], "y0": m["mini_org"][1],
-                              "res": WALK_RES, "scale": m["mini_scale"]}
+                              "res": WALK_RES, "scale": m["mini_scale"],
+                              "flip": 1}
             else:
                 st["mmap"] = {"x0": g["x0"], "y0": g["y0"], "res": WALK_RES,
-                              "scale": min(1.0, 640.0 / max(g["nx"], g["ny"]))}
+                              "scale": min(1.0, 1024.0 / max(g["nx"], g["ny"])),
+                              "flip": 0}
             if self.missions is not None:
                 st["mission"] = {"done": self.missions["done"],
                                  "total": len(self.missions["pu"])}
@@ -980,10 +994,10 @@ class RoamSession:
             return img
         vis = img.astype(np.uint8).copy()
         p0, p1 = tuple(uv[0].astype(int)), tuple(uv[1].astype(int))
-        cv2.line(vis, p0, p1, (40, 216, 255), 3, cv2.LINE_AA)
+        cv2.line(vis, p0, p1, (255, 213, 74), 3, cv2.LINE_AA)
         pul = 9 + int(4 * math.sin(time.time() * 5.0))
-        cv2.circle(vis, p0, pul + 6, (40, 216, 255), 2, cv2.LINE_AA)
-        cv2.circle(vis, p0, pul - 3, (40, 216, 255), -1, cv2.LINE_AA)
+        cv2.circle(vis, p0, pul + 6, (255, 213, 74), 2, cv2.LINE_AA)
+        cv2.circle(vis, p0, pul - 3, (255, 213, 74), -1, cv2.LINE_AA)
         return vis
 
     def frame_jpeg(self) -> bytes:
