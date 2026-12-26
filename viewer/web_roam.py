@@ -65,8 +65,8 @@ DRIVE_HANDBRK = 28.0
 DRIVE_STEER = 0.5   # 最大前轮角(rad)
 DRIVE_WB = 2.7      # 轴距(自行车模型)
 DRIVE_EYE = 1.30    # 司机眼高
-CHASE_DIST = 7.5    # 追尾相机: 车后距离/高度/俯仰
-CHASE_H = 2.9
+HOOD_DIST = 0.9     # 第一视角机位前移(引擎盖上方)
+HOOD_H = 1.65       # 机位高(≈KITTI cam2安装高, 贴训练分布的前视机位)
 MISSION_N = 6       # 任务链点数
 MISSION_R_WALK = 8.0
 MISSION_R_DRIVE = 13.0
@@ -235,8 +235,10 @@ class RoamSession:
         # 载具/任务状态(game 分支): drive=街机驾驶, missions=任务链.
         self.drive_yaw = 0.0   # 车头朝向(在 g[u],g[v] 平面内的角度)
         self.drive_v = 0.0     # 纵向速度 m/s
-        self.orbit = 0.0       # 追尾相机绕车偏航(鼠标扰动后自动回正)
-        self.orbit_pitch = 0.34
+        self.orbit = 0.0       # 第一视角视向偏航(鼠标扰动后自动回正)
+        self.orbit_pitch = 0.0
+        self.car_pu = None     # 车辆状态位(与渲染相机解耦)
+        self.car_pv = None
         self.missions = None   # {"pu":[...], "pv":[...], "done":int}
         self.mission_flash = 0.0
         # 烘焙意图记忆: 网格后台构建期间按了 V/G, 烘完自动进入对应模式
@@ -669,32 +671,25 @@ class RoamSession:
         self.drive_v = 0.0
         self.orbit = 0.0
         self._place_car(g, pu, pv)
-        self._snap_chase(g, pu, pv)
+        self._snap_hood(g, pu, pv)
 
     def _place_car(self, g, pu, pv):
-        """车贴地(眼位=地面高程+司机眼高), 仅更新 pos 的世界坐标."""
-        u, v, w = g["u"], g["v"], g["w"]
-        ez = self._walk_ground(g, pu, pv) + DRIVE_EYE
-        self.cam.pos = pu * u + pv * v + ez * w
+        """记录车辆状态位(任务/小地图/物理用), 渲染相机由 _snap_hood 摆放."""
+        self.car_pu, self.car_pv = float(pu), float(pv)
 
-    def _snap_chase(self, g, pu, pv):
-        """追尾相机: 车后上方, 视线看向车前方向."""
+    def _snap_hood(self, g, pu, pv):
+        """驾驶第一视角: 引擎盖上方前视(贴近训练分布的贴地前视机位)."""
         u, v, w = g["u"], g["v"], g["w"]
-        yaw = self.drive_yaw + math.pi + self.orbit
-        cpitch = max(0.08, self.orbit_pitch)
-        bu, bv = math.cos(yaw), math.sin(yaw)
-        cu, cv = math.cos(self.drive_yaw), math.sin(self.drive_yaw)
-        cam_pu = pu + bu * CHASE_DIST * math.cos(cpitch)
-        cam_pv = pv + bv * CHASE_DIST * math.cos(cpitch)
-        ez_car = self._walk_ground(g, pu, pv)
-        ez_cam = max(ez_car + CHASE_H,
-                     self._walk_ground(g, cam_pu, cam_pv) + 1.0)
-        self.cam.pos = (cam_pu * u + cam_pv * v
-                        + ez_cam * w)
-        tx = pu + (cu * 6.0) * u + (cv * 6.0) * v + (ez_car + 0.6) * w
-        f = tx - self.cam.pos
-        nf = float(np.linalg.norm(f))
-        f = f / nf if nf > 1e-9 else np.array([cu, cv, 0.0])
+        yaw = self.drive_yaw + self.orbit
+        pitch = float(np.clip(self.orbit_pitch, -0.45, 0.45))
+        fu, fv = math.cos(self.drive_yaw), math.sin(self.drive_yaw)
+        cam_pu = pu + fu * HOOD_DIST
+        cam_pv = pv + fv * HOOD_DIST
+        ez = self._walk_ground(g, cam_pu, cam_pv) + HOOD_H
+        self.cam.pos = cam_pu * u + cam_pv * v + ez * w
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        f = cp * cy * u + cp * sy * v + sp * w
         r = np.cross(f, w)
         nr = float(np.linalg.norm(r))
         r = r / nr if nr > 1e-9 else np.cross(f, u)
@@ -708,13 +703,15 @@ class RoamSession:
             return
         dt = min(dt, 0.1)
         u, v, w = g["u"], g["v"], g["w"]
-        # --- 鼠标扰动视角, 无输入时自动回正到车尾 ---
+        # --- 鼠标扰动视角, 无输入时自动回正前视 ---
         self.orbit += self.mouse[0]
         self.orbit_pitch = float(np.clip(
-            self.orbit_pitch - self.mouse[1], 0.08, 1.2))
+            self.orbit_pitch - self.mouse[1], -0.45, 0.45))
         self.mouse = [0.0, 0.0]
         if abs(self.orbit) > 1e-4:
             self.orbit *= math.exp(-2.2 * dt)
+        if abs(self.orbit_pitch) > 1e-4:
+            self.orbit_pitch *= math.exp(-2.2 * dt)
         # --- 纵向: 油门/刹车/倒车/手刹 ---
         vmax = DRIVE_MAX_TURBO if self.boost > 1.0 else DRIVE_MAX
         if " " in self.keys:
@@ -743,7 +740,10 @@ class RoamSession:
         self.drive_yaw += yaw_rate * dt
         # --- 平移 + 碰撞(3 采样点: 中心+左右翼, 车宽≈1.5m) ---
         cu, cv = math.cos(self.drive_yaw), math.sin(self.drive_yaw)
-        pu, pv = float(self.cam.pos @ u), float(self.cam.pos @ v)
+        if self.car_pu is None:
+            self._drive_spawn(g)
+            return
+        pu, pv = self.car_pu, self.car_pv
         nu, nv = pu + cu * self.drive_v * dt, pv + cv * self.drive_v * dt
         lat_u, lat_v = -cv, cu
         probes = [(0.0, 0.0), (0.75, 0.0), (-0.75, 0.0)]
@@ -766,7 +766,7 @@ class RoamSession:
             self._drive_spawn(g)
             return
         self._place_car(g, pu, pv)
-        self._snap_chase(g, pu, pv)
+        self._snap_hood(g, pu, pv)
         self._check_mission(g, pu, pv, MISSION_R_DRIVE)
 
     # ------------------------------------------------------------------
@@ -856,10 +856,14 @@ class RoamSession:
             st["kmh"] = abs(self.drive_v) * 3.6
         g = m.get("walk")
         if self.move_mode in ("walk", "drive") and g is not None:
-            pu, pv = float(self.cam.pos @ g["u"]), float(self.cam.pos @ g["v"])
-            f = self.cam.forward()
+            if self.move_mode == "drive" and self.car_pu is not None:
+                pu, pv = self.car_pu, self.car_pv
+                st["yaw"] = self.drive_yaw
+            else:
+                pu, pv = float(self.cam.pos @ g["u"]), float(self.cam.pos @ g["v"])
+                f = self.cam.forward()
+                st["yaw"] = math.atan2(float(f @ g["v"]), float(f @ g["u"]))
             st["pos"] = [pu, pv]
-            st["yaw"] = math.atan2(float(f @ g["v"]), float(f @ g["u"]))
             st["mmap"] = {"x0": g["x0"], "y0": g["y0"], "res": WALK_RES,
                           "scale": min(1.0, 640.0 / max(g["nx"], g["ny"]))}
             if self.missions is not None:
